@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1797958052838,
+      "tag": "0000_wise_union_jack",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797958054127,
+      "tag": "0001_constraints_and_indexes",
+      "breakpoints": true
+    }
+  ]
+}
