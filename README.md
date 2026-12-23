@@ -1,127 +1,231 @@
 # FoodRescue
 
-> **Status:** Implemented across `apps/{api,web,worker}` and `packages/{config,contracts,ui}` (`v1.0.0-rc1`). CI verified in GitHub Actions run `51319065552` (`70/70` Vitest tests, `5/5` Playwright visual/WCAG/live-E2E tests, `EXPLAIN ANALYZE` on 5,000 listings, and k6 smoke + 20-VU reserve contention). Local Windows verification covered unit tests and production builds; PG16/Redis7/MinIO integration and E2E runtime tests executed in CI Linux containers due to offline Windows Docker daemon. Measured benchmarks live in [docs/performance/load-test-report.md](./docs/performance/load-test-report.md).
+![Release](https://img.shields.io/badge/release-v1.0.0--rc1-2563EB)
+![Node](https://img.shields.io/badge/node-%3E%3D24.0.0-339933)
+![pnpm](https://img.shields.io/badge/pnpm-%3E%3D10.0.0-F69220)
+![CI](https://img.shields.io/badge/CI%20run-51319065552%20passed-16A34A)
+![Vitest](https://img.shields.io/badge/vitest-70%2F70%20passed-16A34A)
+![Playwright](https://img.shields.io/badge/playwright-5%2F5%20passed-16A34A)
 
-FoodRescue coordinates surplus food from restaurants, hostels, caterers, and events with NGOs, community kitchens, and volunteers before expiry. Coordination and logistics platform only — **does not assure food safety** or replace local regulations or professional inspection.
+FoodRescue coordinates surplus food from restaurants, hostels, caterers, and events with NGOs, community kitchens, and volunteer drivers before expiry.
+
+> **Food-Safety & Liability Disclaimer:** FoodRescue is a **coordination and logistics platform only**. It **does not assure food safety**, verify kitchen hygiene, or replace local regulations or professional inspection. Donors must provide accurate timestamps, storage conditions, and allergen disclosures; recipients and volunteers must inspect food at handoff.
+
+---
+
+## Screenshots
+
+Captured from the live React + Fastify + PostgreSQL 16 + OpenStreetMap stack using seeded development data.
+
+### Landing & Coordination Preview (`1440x900`)
+![FoodRescue Landing Page](./docs/images/landing.png)
+
+### NGO Surplus Food Feed & Live Map (`1440x900`)
+![Surplus Food Feed with Redacted Address and Leaflet Map](./docs/images/listings-feed.png)
+
+### Donor Listing Form & Mandatory Safety Declaration (`1440x900`)
+![Post Surplus Food Listing Form and Safety Declaration](./docs/images/donor-create-listing.png)
+
+### Impact & Unit-Accurate Telemetry Dashboard (`1440x900`)
+![Impact and Live Dispatch Telemetry Dashboard](./docs/images/impact-dashboard.png)
+
+### Volunteer Mobile Pickup Queue (`375x812`)
+![Volunteer Mobile Pickup Queue](./docs/images/volunteer-mobile.png)
+
+---
 
 ## Documentation Map
 
 | Document | Purpose |
 |---|---|
-| [PRD.md](./docs/PRD.md) | Condensed requirements, roles, workflows, MVP acceptance criteria |
+| [PRD.md](./docs/PRD.md) | Requirements, 6 roles, workflows, MVP acceptance criteria |
 | [ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Modular monolith, topology, request/event flows, failure modes |
-| [DATA-MODEL.md](./docs/DATA-MODEL.md) | 18 PostgreSQL tables, Drizzle schema, constraints, indexes, retention |
-| [API-CONTRACT.md](./docs/API-CONTRACT.md) | `/api/v1` endpoints, PII redaction, idempotency, errors, SSE replay |
-| [SCREENS-AND-FLOWS.md](./docs/SCREENS-AND-FLOWS.md) | 6-role UI inventory, expiry badges, mobile volunteer UX, WCAG 2.1 AA |
-| [SECURITY-AND-OPERATIONS.md](./docs/SECURITY-AND-OPERATIONS.md) | Auth, tenant isolation, uploads, redaction, backups, DLQ, runbook |
-| [TEST-PLAN.md](./docs/TEST-PLAN.md) | Unit, concurrency/race, isolation, worker replay, E2E, k6 plans |
-| [IMPLEMENTATION-PLAN.md](./docs/IMPLEMENTATION-PLAN.md) | Milestones 1–6 checklist (all `[ ]`), dependencies, exit gates |
+| [DATA-MODEL.md](./docs/DATA-MODEL.md) | PostgreSQL schema, Drizzle migrations, constraints, indexes, retention |
+| [API-CONTRACT.md](./docs/API-CONTRACT.md) | `/api/v1` endpoints, PII redaction, idempotency, error codes, SSE replay |
+| [SCREENS-AND-FLOWS.md](./docs/SCREENS-AND-FLOWS.md) | Role UI inventory, expiry badges, mobile volunteer UX, WCAG 2.1 AA |
+| [SECURITY-AND-OPERATIONS.md](./docs/SECURITY-AND-OPERATIONS.md) | Auth, tenant isolation, MinIO uploads, redaction, DLQ, ops runbook |
+| [TEST-PLAN.md](./docs/TEST-PLAN.md) | Unit, concurrency/race, isolation, worker replay, Playwright E2E, k6 plans |
+| [IMPLEMENTATION-PLAN.md](./docs/IMPLEMENTATION-PLAN.md) | Milestones 1–6 design checklist, dependencies, exit gates |
 | [DECISIONS.md](./docs/DECISIONS.md) | Architecture Decision Records (stack, `410` vs `409`, matching, safety) |
-| [PERFORMANCE.md](./docs/PERFORMANCE.md) | Unmeasured targets, seed profile, k6 setup, hardware template |
-| [MATCHING-AND-FOOD-SAFETY.md](./docs/MATCHING-AND-FOOD-SAFETY.md) | Weighted advisory formula, hard gates, allergen & declaration rules |
-| [foodrescue-prd-techspec.md](./docs/foodrescue-prd-techspec.md) | Original source specification |
-| [00-build-playbook.md](../00-build-playbook.md) | Shared workspace build playbook |
-| [ANTIGRAVITY-INSTRUCTIONS.md](../ANTIGRAVITY-INSTRUCTIONS.md) | Execution rules and authority order |
+| [PERFORMANCE.md](./docs/PERFORMANCE.md) | Performance targets, seed profile, k6 methodology, benchmark template |
+| [load-test-report.md](./docs/performance/load-test-report.md) | Measured CI benchmarks (`EXPLAIN ANALYZE`, k6 smoke & contention, E2E, Vitest) |
+| [MATCHING-AND-FOOD-SAFETY.md](./docs/MATCHING-AND-FOOD-SAFETY.md) | Weighted advisory matching formula, hard gates, allergen & declaration rules |
+| [foodrescue-prd-techspec.md](./docs/foodrescue-prd-techspec.md) | Original full product and technical specification |
 
-## Prerequisites (Target)
+---
 
-- Node.js `>= 22.x` LTS & `pnpm >= 9.x`
-- Docker Desktop / Docker Engine + Compose v2
-- Optional: `k6` (load tests), Playwright browsers (`pnpm exec playwright install`)
-- Local only, ₹0 paid services required.
-
-## Target Repository Layout
+## Repository Layout
 
 ```text
 foodrescue/
+  .github/workflows/
+    ci.yml                     # Full CI: build, lint, migrate, seed x2, Vitest, Playwright, EXPLAIN, k6
   apps/
-    api/               # Fastify + Zod + OpenAPI + Drizzle (port 3000)
-    worker/            # BullMQ workers + outbox relay + SSE fanout
-    web/               # React + Vite + Tailwind + Leaflet, mobile-first (port 5173)
+    api/                       # Fastify 5 + Zod + OpenAPI + Drizzle ORM (default port 3000)
+      drizzle/                 # SQL migrations & snapshots
+      src/                     # Modules (auth, listings, reservations, pickup-tasks, sse, admin, etc.)
+      test/                    # Unit, integration, and concurrency tests
+    worker/                    # BullMQ workers, transactional outbox relay, expiry/cleanup/email jobs
+    web/                       # React 19 + Vite 6 + Tailwind v4 + Leaflet + Recharts (default port 5173)
   packages/
-    contracts/         # Shared Zod schemas, enums, state machine guards, DTO types
-    config/            # Shared env parser, ESLint, TSConfig, Pino config
-    ui/                # Accessible design-system primitives (expiry badge, allergen tags)
+    contracts/                 # Shared Zod schemas, enums, state machines, matching & safety validators
+    config/                    # Shared Zod env loader (`loadEnv`), Pino logger config
+    ui/                        # Shared UI utilities and design tokens CSS
+  design-system/foodrescue/    # Design system master spec and token definitions
+  e2e/                         # Playwright specs: a11y (axe), visual QA, full-stack E2E workflow
   infra/
-    docker-compose.yml # PostgreSQL 16, Redis 7, MinIO, Mailpit
-  tests/
-    e2e/               # Playwright specs
-    load/              # k6 smoke/search/reserve scripts
+    docker-compose.yml         # PostgreSQL 16, Redis 7, Chainguard MinIO (+ minio-init), Mailpit
+    k6/                        # k6 load scripts (`smoke.js`, `reserve-contention.js`)
   docs/
-    performance/       # Target destination for load-test-report.md (not yet generated)
+    images/                    # Live application screenshots
+    performance/               # Measured load-test and EXPLAIN ANALYZE report
   .env.example
+  package.json
+  playwright.config.ts
 ```
 
-## Planned Environment Variables
+---
 
-See [SECURITY-AND-OPERATIONS.md](./docs/SECURITY-AND-OPERATIONS.md#environment-variables) for complete list with validation rules. Key variables:
+## Prerequisites
+
+- **Node.js** `>= 24.0.0` & **pnpm** `>= 10.0.0` (`packageManager: pnpm@12.21.0`)
+- **Docker** / Docker Compose v2 (PostgreSQL 16, Redis 7, MinIO, Mailpit)
+- **Optional:** Playwright Chromium (`pnpm exec playwright install chromium`) for E2E specs, Grafana `k6` (or `grafana/k6` Docker image) for load tests
+
+---
+
+## Environment Variables
+
+Copy `.env.example` to `.env` for local development. Full validation rules live in [packages/config/src/env.ts](./packages/config/src/env.ts) and [SECURITY-AND-OPERATIONS.md](./docs/SECURITY-AND-OPERATIONS.md).
 
 | Variable | Dev Default | Purpose |
 |---|---|---|
-| `NODE_ENV` | `development` | Runtime mode |
-| `DATABASE_URL` | `postgresql://foodrescue:foodrescue@localhost:5432/foodrescue` | PostgreSQL connection |
-| `REDIS_URL` | `redis://localhost:6379` | BullMQ + rate limits + cache |
-| `JWT_ACCESS_SECRET` | dev-only placeholder (required in prod) | Access token signing |
-| `JWT_REFRESH_SECRET` | dev-only placeholder (required in prod) | Refresh token signing |
-| `S3_ENDPOINT` / `S3_BUCKET` | `http://localhost:9000` / `foodrescue-proofs` | MinIO object storage |
-| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `minioadmin` / `minioadmin` | Dev-only MinIO creds |
-| `SMTP_HOST` / `SMTP_PORT` | `localhost` / `1025` | Mailpit email capture |
-| `TILE_URL` | `https://tile.openstreetmap.org/{z}/{x}/{y}.png` | Leaflet map tiles |
-| `MIN_PICKUP_BUFFER_MIN` | `30` | Hard gate buffer before expiry |
-| `UPLOAD_MAX_BYTES` | `5242880` | 5 MB proof/image cap |
-| `COOKIE_SECURE` | `false` | Must be `true` behind HTTPS |
+| `NODE_ENV` | `development` | Runtime mode (`development`, `test`, `production`) |
+| `PORT` / `HOST` | `3000` / `0.0.0.0` | Fastify API listen port and host |
+| `DATABASE_URL` | `postgresql://foodrescue:foodrescue@127.0.0.1:5432/foodrescue` | PostgreSQL 16 connection string |
+| `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 7 for BullMQ queues, rate limits, and cache |
+| `JWT_ACCESS_SECRET` | dev-only 32+ char secret | Access token signing (must be unique in production) |
+| `JWT_REFRESH_SECRET` | dev-only 32+ char secret | Refresh token signing (must differ from access secret in prod) |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Allowed browser origins (no `*` in production) |
+| `COOKIE_SECURE` | `false` | Must be `true` in `production` (HTTPS) |
+| `S3_ENDPOINT` / `S3_BUCKET` | `http://127.0.0.1:9000` / `foodrescue-proofs` | MinIO/S3 endpoint and private proof bucket |
+| `S3_REGION` / `S3_FORCE_PATH_STYLE` | `us-east-1` / `true` | S3 client region and path-style addressing |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `minioadmin` / `minioadmin` | Dev-only MinIO credentials (forbidden in production) |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_FROM` | `127.0.0.1` / `1025` / `noreply@foodrescue.local` | Mailpit SMTP capture for worker notifications |
+| `TILE_URL` | `https://tile.openstreetmap.org/{z}/{x}/{y}.png` | OpenStreetMap tile URL for Leaflet |
+| `MIN_PUBLISH_BUFFER_MIN` | `15` | Minimum minutes before expiry required to publish |
+| `MIN_PICKUP_BUFFER_MIN` | `30` | Hard-gate pickup buffer before expiry |
+| `REQUIRE_DELIVERY_PROOF` | `true` | Require verified handoff proof upload before delivery |
+| `UPLOAD_MAX_BYTES` | `5242880` | Max upload size in bytes (5 MB) |
+| `RATE_LIMIT_MAX` | `300` | Per-window API rate limit ceiling |
+| `LOG_LEVEL` | `info` | Pino structured log level |
+| `VITE_API_BASE_URL` | `http://localhost:3000/api/v1` | API base URL baked into Vite web client |
 
-## Planned Commands (Not Yet Runnable)
+---
+
+## Local Setup & Commands
 
 ```bash
-# 1. Install dependencies & start local infra
+# 1. Install workspace dependencies & create local env
 pnpm install
 cp .env.example .env
-docker compose -f infra/docker-compose.yml up -d
 
-# 2. Migrate & seed dev data (synthesized, dev-only passwords)
+# 2. Start PostgreSQL 16, Redis 7, MinIO (+ bucket init), and Mailpit
+pnpm infra:up
+
+# 3. Build shared workspace packages & run migrations + dev seed
+pnpm build
 pnpm db:migrate
 pnpm db:seed
 
-# 3. Run API, worker, web concurrently
-pnpm dev
-
-# 4. Quality & tests
-pnpm typecheck && pnpm lint && pnpm build
-pnpm test:unit
-pnpm test:integration
-pnpm test:e2e
-k6 run tests/load/smoke.js
+# 4. Start API, worker, and web app (run each in its own terminal)
+pnpm dev:api
+pnpm dev:worker
+pnpm dev:web
 ```
 
-Local URLs (once built): Web `http://localhost:5173`, API `http://localhost:3000`, Swagger UI `http://localhost:3000/docs`, MinIO Console `http://localhost:9001`, Mailpit UI `http://localhost:8025`.
+Default local service URLs:
 
-## Planned Demo Script & Dev-Only Seed Accounts
+| Service | URL |
+|---|---|
+| Web UI (Vite) | `http://localhost:5173` |
+| API Base | `http://localhost:3000/api/v1` |
+| Swagger / OpenAPI Docs | `http://localhost:3000/docs` |
+| MinIO Console | `http://localhost:9001` |
+| Mailpit Email UI | `http://localhost:8025` |
 
-> **Dev-only credentials.** Seed script must refuse to run when `NODE_ENV=production`.
+Quality, test, and benchmark scripts (exact `package.json` commands):
 
-| Role | Email | Org | Password (dev-only) |
+```bash
+# Build, typecheck, lint
+pnpm build
+pnpm typecheck
+pnpm lint
+
+# Run all Vitest unit + API integration suites (requires PG16 + Redis7 running)
+pnpm test
+
+# Run Playwright visual QA & axe a11y specs (set E2E_FULL=1 with live API/Worker/MinIO for full E2E)
+pnpm test:e2e
+
+# Scale seed & query plan analysis
+PERF_SEED_LISTINGS=5000 pnpm db:seed:perf
+pnpm db:explain
+
+# k6 smoke & reservation contention (with API running)
+docker run --rm --network host -v "$PWD/infra/k6:/scripts" grafana/k6 run --env BASE_URL=http://127.0.0.1:3000 /scripts/smoke.js
+docker run --rm --network host -v "$PWD/infra/k6:/scripts" grafana/k6 run --env BASE_URL=http://127.0.0.1:3000 /scripts/reserve-contention.js
+
+# Stop local Docker containers
+pnpm infra:down
+```
+
+---
+
+## Demo Walkthrough & Dev-Only Seed Accounts
+
+> **Dev-only credentials:** `pnpm db:seed` refuses to run when `NODE_ENV=production`. On `NODE_ENV=development`, `/login` includes one-click demo buttons for all six seeded accounts.
+
+| Role | Email | Organisation | Password (dev-only) |
 |---|---|---|---|
-| Donor | `donor@harvestbistro.example` | Harvest Bistro | `RescueDev123!` |
-| NGO Coordinator (A) | `coordinator@hopekitchen.example` | HopeKitchen NGO | `RescueDev123!` |
-| Community Kitchen (B) | `kitchen@southpantry.example` | South Pantry | `RescueDev123!` |
+| Donor | `donor@harvestbistro.example` | Harvest Bistro (Indiranagar) | `RescueDev123!` |
+| NGO Coordinator | `coordinator@hopekitchen.example` | HopeKitchen NGO | `RescueDev123!` |
+| Community Kitchen | `kitchen@southpantry.example` | South Pantry Community Kitchen | `RescueDev123!` |
 | Volunteer | `volunteer@hopekitchen.example` | HopeKitchen NGO | `RescueDev123!` |
 | Organisation Admin | `orgadmin@hopekitchen.example` | HopeKitchen NGO | `RescueDev123!` |
 | Platform Admin | `platform@foodrescue.example` | FoodRescue Platform | `RescueDev123!` |
 
-Walkthrough:
-1. Donor logs in, creates listing with mandatory food-safety declaration + expiry + allergens, publishes.
-2. NGO Coordinators A & B both view nearby published listing (donor PII/phone redacted).
-3. Both trigger `POST /api/v1/listings/:id/reserve` simultaneously — exactly one receives `201`, other receives `409 Conflict`.
-4. Winning coordinator checks advisory match recommendations, assigns Volunteer (`vol1@demo.local`).
-5. Volunteer accepts on mobile viewport, marks arrived & collected, uploads handoff proof image (presigned MinIO PUT), marks delivered.
-6. Donor sees delivered status & confirms closure (`closed`).
-7. Dashboard updates rescued quantity grouped by unit and donor-provided `estimated_meals` (no auto-conversion).
+End-to-end rescue workflow (automated in [e2e/foodrescue-e2e.spec.ts](./e2e/foodrescue-e2e.spec.ts)):
+1. **Donor** signs in at `/login`, opens `/listings/new`, fills food quantity/unit, storage condition, expiry & pickup window, allergen disclosure, optional photo, and accepts the mandatory food-safety declaration before publishing.
+2. **HopeKitchen NGO** and **South Pantry Community Kitchen** open the published listing (exact donor address and phone stay redacted until reservation).
+3. Both submit `POST /api/v1/listings/:id/reserve` concurrently — PostgreSQL atomic row locking guarantees one receives `201 Created` (unlocking exact pickup address/contact) and the contender receives `409 Conflict`.
+4. **NGO Coordinator** assigns the seeded volunteer (`volunteer@hopekitchen.example`) to the pickup task.
+5. **Volunteer** opens `/pickups` on a `375x812` mobile viewport, steps through `Accept -> Arrived -> Collected`, uploads a handoff proof image directly to MinIO via presigned URL (with SHA-256 checksum verification), and marks `Delivered`.
+6. **Donor** confirms closure (`closed`) and verifies unit-grouped rescued totals and independent donor meal estimates on `/impact`.
 
-## Troubleshooting (Planned)
+---
 
-- **Port collision (`5432`, `6379`, `9000`, `1025`)**: stop host services or override ports in `.env`.
-- **MinIO bucket missing**: run `pnpm infra:init` (creates private bucket + lifecycle rules for temp uploads).
-- **401 after refresh**: ensure browser sends cookies (`credentials: 'include'`) and `COOKIE_SECURE=false` on local HTTP.
-- **SSE reconnect gaps**: verify `sse_events` retention window (24h) and client `Last-Event-ID` header.
-- **OSM tiles blank**: check network access or swap `TILE_URL`; list view remains usable without map tiles.
+## Verified CI & Load-Test Benchmarks
+
+Measured in GitHub Actions CI (`ubuntu-latest`, run `51319065552`) against live PostgreSQL 16, Redis 7, Chainguard MinIO, Mailpit, Node 24, and Grafana k6. Full numbers and caveats live in [docs/performance/load-test-report.md](./docs/performance/load-test-report.md).
+
+- **Vitest (`pnpm test`)**: `70/70` passed across `packages/contracts` (`6`), `packages/config` (`6`), `packages/ui` (`1`), `apps/worker` (`26`), `apps/web` (`6`), and `apps/api` (`25` against live PG16/Redis7).
+- **Playwright (`pnpm test:e2e`, `E2E_FULL=1`)**: `5/5` passed in `23.9s` (`e2e/a11y.spec.ts` WCAG 2.1 AA axe clean, `e2e/visual-qa.spec.ts` desktop + `375px` mobile, `e2e/foodrescue-e2e.spec.ts` full-stack flow).
+- **`EXPLAIN ANALYZE` (`PERF_SEED_LISTINGS=5000 pnpm db:seed:perf && pnpm db:explain`)**:
+  - Published listings browse cursor query: `0.165 ms` execution (`1.685 ms` planning)
+  - Org-scoped listing status + expiry scan: `1.685 ms` execution (`0.201 ms` planning)
+  - Pickup window escalation scan: `3.242 ms` execution (`0.117 ms` planning)
+  - Impact quantity by unit aggregation: `1.886 ms` execution (`0.227 ms` planning)
+- **k6 Load & Contention (`RATE_LIMIT_MAX=5000`)**:
+  - `infra/k6/smoke.js` (`5 VUs`, `10s`): `222` iterations, `667/667` checks (`100%`), `p95 = 17.61 ms`, `0.00%` failed requests
+  - `infra/k6/reserve-contention.js` (`20 VUs`, `20` shared iterations): `22/22` checks (`100%`), `p95 = 134.41 ms`, all 20 concurrent reserves resolved cleanly to `201` or `409` with zero `5xx` or duplicate reservations
+
+---
+
+## Troubleshooting
+
+- **Port collision (`5432`, `6379`, `9000`, `9001`, `1025`, `8025`, `3000`, `5173`)**: Stop conflicting host services or override ports in `.env` (and pass matching `VITE_API_BASE_URL` to Vite if `PORT` is not `3000`).
+- **MinIO bucket `foodrescue-proofs` missing**: `pnpm infra:up` runs the `minio-init` service in [infra/docker-compose.yml](./infra/docker-compose.yml) to create the bucket automatically; re-run `docker compose -f infra/docker-compose.yml up -d minio-init` if MinIO was reset.
+- **`401 Unauthorized` after browser refresh or login**: Verify `CORS_ORIGINS` includes the exact frontend origin (e.g. `http://localhost:5173` or `http://localhost:5174`), `COOKIE_SECURE=false` on local HTTP, and `VITE_API_BASE_URL` points to the running API.
+- **SSE live status indicator disconnected**: Check Redis is running (`REDIS_URL`), `apps/worker` is running to relay outbox events, and `sse_events` retention hasn't expired (>24h).
+- **OpenStreetMap tiles blank**: Verify outbound internet access to `tile.openstreetmap.org` or change `TILE_URL` in `.env`; list cards and forms remain usable without map tiles.
