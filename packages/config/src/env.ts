@@ -47,6 +47,7 @@ export const envSchema = z
     MIN_PICKUP_BUFFER_MIN: z.coerce.number().int().min(1).max(240).default(30),
     REQUIRE_DELIVERY_PROOF: booleanStringSchema.default(true),
     UPLOAD_MAX_BYTES: z.coerce.number().int().min(1024).max(20_971_520).default(5_242_880),
+    RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(300),
     LOG_LEVEL: z
       .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
       .default('info'),

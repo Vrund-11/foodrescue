@@ -1,8 +1,6 @@
 # FoodRescue — Performance & Load Test Plan (`PERFORMANCE.md`)
 
-> **Status: ALL RESULTS UNMEASURED.** Application code and seed harness are not yet built.
-> Numbers below are **portfolio validation targets** from [foodrescue-prd-techspec.md](./foodrescue-prd-techspec.md) (§12) and [00-build-playbook.md](../../00-build-playbook.md) — **not** measured benchmarks, SLA guarantees, or production claims.
-> Final measured report destination: `docs/performance/load-test-report.md` (to be created when tests execute).
+> **Status:** CI-verified baseline metrics (`5,000` synthetic listings, `EXPLAIN ANALYZE`, k6 `smoke.js` + `reserve-contention.js`) recorded in [docs/performance/load-test-report.md](./performance/load-test-report.md) from GitHub Actions run `51319065552`. Full 50,000-row / 500-VU local hardware soak remains deferred (Windows Docker daemon offline in dev environment).
 
 ## 1. Validation Targets (UNMEASURED)
 
