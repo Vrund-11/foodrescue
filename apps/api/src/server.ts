@@ -1,10 +1,14 @@
 import { loadDotEnvFile, loadEnv } from '@foodrescue/config';
 import { buildApp } from './app.js';
+import { registerDomainModules } from './core-modules.js';
 
 async function main(): Promise<void> {
   loadDotEnvFile();
   const env = loadEnv();
-  const { app, closeDeps } = await buildApp({ env });
+  const { app, closeDeps } = await buildApp({
+    env,
+    registerModules: registerDomainModules,
+  });
 
   const shutdown = async (signal: string) => {
     app.log.info({ signal }, 'Shutting down FoodRescue API');
