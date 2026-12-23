@@ -97,6 +97,18 @@ export async function registerAuthRoutes(
       }
 
       const assignedRole = input.role ?? defaultRoleForOrgType(input.organisationType);
+      const secondaryRole: OrgRole =
+        assignedRole === 'org_admin'
+          ? defaultRoleForOrgType(input.organisationType)
+          : 'org_admin';
+      const isRecipientOrg =
+        input.organisationType === 'ngo' || input.organisationType === 'community_kitchen';
+      const defaultCategories = isRecipientOrg
+        ? ['cooked_meals', 'bakery', 'produce', 'dry_goods', 'dairy_chilled', 'beverages']
+        : [];
+      const defaultStorage = isRecipientOrg
+        ? (['hot_held', 'chilled', 'frozen', 'ambient', 'dry_packaged'] as const)
+        : (['ambient', 'dry_packaged'] as const);
       const rawRefreshToken = generateRefreshToken();
       const refreshHash = hashRefreshToken(rawRefreshToken, env.JWT_REFRESH_SECRET);
       const refreshExpiresAt = new Date(Date.now() + REFRESH_TTL_SECONDS * 1000);
@@ -112,6 +124,11 @@ export async function registerAuthRoutes(
             type: input.organisationType,
             status: 'active',
             timezone: input.timezone,
+            addressLine: input.addressLine ?? null,
+            baseLatitude: input.baseLatitude ?? null,
+            baseLongitude: input.baseLongitude ?? null,
+            acceptedCategories: input.acceptedCategories ?? defaultCategories,
+            supportedStorage: input.supportedStorage ?? [...defaultStorage],
           })
           .returning();
 
@@ -149,6 +166,16 @@ export async function registerAuthRoutes(
           throw new AppError(500, ERROR_CODES.INTERNAL_ERROR, 'Failed to create membership.');
         }
 
+        const [secondaryMembership] = await tx
+          .insert(memberships)
+          .values({
+            organisationId: org.id,
+            userId: user.id,
+            role: secondaryRole,
+            status: 'active',
+          })
+          .returning();
+
         await tx.insert(refreshSessions).values({
           userId: user.id,
           familyId,
@@ -158,7 +185,7 @@ export async function registerAuthRoutes(
           expiresAt: refreshExpiresAt,
         });
 
-        return { org, user, membership };
+        return { org, user, membership, secondaryMembership };
       });
 
       const accessToken = await signAccessToken(
@@ -173,6 +200,18 @@ export async function registerAuthRoutes(
 
       setAuthCookies(reply, env, { accessToken, refreshToken: rawRefreshToken });
 
+      const membershipDtos = [created.membership, created.secondaryMembership]
+        .filter((m): m is NonNullable<typeof m> => Boolean(m))
+        .map((m) => ({
+          id: m.id,
+          organisationId: created.org.id,
+          organisationName: created.org.name,
+          organisationType: created.org.type,
+          organisationStatus: created.org.status,
+          role: m.role,
+          status: m.status,
+        }));
+
       const payload: AuthResponseDto = {
         user: {
           id: created.user.id,
@@ -183,17 +222,7 @@ export async function registerAuthRoutes(
         },
         activeOrganisationId: created.org.id,
         activeRole: created.membership.role,
-        memberships: [
-          {
-            id: created.membership.id,
-            organisationId: created.org.id,
-            organisationName: created.org.name,
-            organisationType: created.org.type,
-            organisationStatus: created.org.status,
-            role: created.membership.role,
-            status: created.membership.status,
-          },
-        ],
+        memberships: membershipDtos,
       };
 
       return reply.status(201).send(payload);
@@ -587,9 +616,21 @@ export async function registerAuthRoutes(
     },
     async (request, reply) => {
       const auth = request.auth!;
-      const target = auth.memberships.find(
-        (m) => m.organisationId === request.body.organisationId,
-      );
+      const target = request.body.membershipId
+        ? auth.memberships.find(
+            (m) =>
+              m.id === request.body.membershipId &&
+              m.organisationId === request.body.organisationId,
+          )
+        : request.body.role
+          ? auth.memberships.find(
+              (m) =>
+                m.organisationId === request.body.organisationId &&
+                m.role === request.body.role,
+            )
+          : auth.memberships.find(
+              (m) => m.organisationId === request.body.organisationId,
+            );
 
       if (!target) {
         throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Organisation not found.');

@@ -24,9 +24,15 @@ interface AuthContextValue {
     phone?: string;
     organisationName: string;
     organisationType: 'donor' | 'ngo' | 'community_kitchen';
+    addressLine?: string;
+    baseLatitude?: number;
+    baseLongitude?: number;
   }) => Promise<SessionAuth>;
   logout: () => Promise<void>;
-  switchOrg: (organisationId: string) => Promise<void>;
+  switchOrg: (
+    organisationId: string,
+    opts?: { membershipId?: string; role?: string },
+  ) => Promise<void>;
   refreshSession: () => Promise<void>;
 }
 
@@ -93,6 +99,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       phone?: string;
       organisationName: string;
       organisationType: 'donor' | 'ngo' | 'community_kitchen';
+      addressLine?: string;
+      baseLatitude?: number;
+      baseLongitude?: number;
     }) => {
       const auth = await api.register({ ...payload, timezone: 'Asia/Kolkata' });
       applySession(auth);
@@ -112,8 +121,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [applySession, queryClient]);
 
   const switchOrg = useCallback(
-    async (organisationId: string) => {
-      const next = await api.switchOrg(organisationId);
+    async (organisationId: string, opts?: { membershipId?: string; role?: string }) => {
+      const next = await api.switchOrg(organisationId, opts);
       applySession(next);
       queryClient.clear();
     },
@@ -123,6 +132,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const activeMembership = useMemo(() => {
     if (!session) return null;
     return (
+      session.memberships.find(
+        (m) =>
+          m.organisationId === session.activeOrganisationId &&
+          m.role === session.activeRole,
+      ) ??
       session.memberships.find((m) => m.organisationId === session.activeOrganisationId) ??
       session.memberships[0] ??
       null

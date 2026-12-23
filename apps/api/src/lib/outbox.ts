@@ -35,7 +35,7 @@ export interface ImpactEventInput {
 }
 
 export interface OutboxEventInput {
-  aggregateType: 'food_listing' | 'reservation' | 'pickup_task';
+  aggregateType: 'food_listing' | 'reservation' | 'pickup_task' | 'membership';
   aggregateId: string;
   eventType: string;
   payloadJson: Record<string, unknown>;

@@ -42,7 +42,14 @@ export const envSchema = z
     SMTP_HOST: z.string().min(1).default('127.0.0.1'),
     SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(1025),
     SMTP_FROM: z.string().email().default('noreply@foodrescue.local'),
-    TILE_URL: z.string().min(1).default('https://tile.openstreetmap.org/{z}/{x}/{y}.png'),
+    TILE_URL: z
+      .string()
+      .min(1)
+      .default('https://tile.openstreetmap.de/{z}/{x}/{y}.png'),
+    VITE_TILE_URL: z
+      .string()
+      .min(1)
+      .default('https://tile.openstreetmap.de/{z}/{x}/{y}.png'),
     MIN_PUBLISH_BUFFER_MIN: z.coerce.number().int().min(1).max(240).default(15),
     MIN_PICKUP_BUFFER_MIN: z.coerce.number().int().min(1).max(240).default(30),
     REQUIRE_DELIVERY_PROOF: booleanStringSchema.default(true),

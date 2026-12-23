@@ -37,7 +37,7 @@ async function setupMockSession(
         }),
       });
     }
-    if (path === '/notifications' || path === '/listings' || path === '/volunteers/pickup-tasks' || path === '/volunteers/me/availability' || path.startsWith('/admin/')) {
+    if (path === '/notifications' || path === '/listings' || path === '/volunteers/pickup-tasks' || path === '/volunteers/availability' || path.startsWith('/admin/')) {
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: [], nextCursor: null, hasMore: false }) });
     }
     if (path === `/organisations/${orgId}`) {

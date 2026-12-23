@@ -83,6 +83,7 @@ const myTasksQuerySchema = z.object({
   status: pickupStatusSchema.optional(),
   activeOnly: z.coerce.boolean().optional(),
   volunteerId: uuidSchema.optional(),
+  listingId: uuidSchema.optional(),
 });
 
 const myTaskItemSchema = pickupTaskDtoSchema.extend({
@@ -844,6 +845,8 @@ export async function registerPickupTaskRoutes(
     if (auth.activeRole === 'volunteer') {
       conditions.push(eq(pickupTasks.volunteerId, auth.userId));
       conditions.push(eq(pickupTasks.recipientOrganisationId, auth.activeOrganisationId));
+    } else if (auth.activeRole === 'donor') {
+      conditions.push(eq(foodListings.organisationId, auth.activeOrganisationId));
     } else if (auth.activeRole === 'platform_admin') {
       if (query.volunteerId) {
         conditions.push(eq(pickupTasks.volunteerId, query.volunteerId));
@@ -853,6 +856,10 @@ export async function registerPickupTaskRoutes(
       if (query.volunteerId) {
         conditions.push(eq(pickupTasks.volunteerId, query.volunteerId));
       }
+    }
+
+    if (query.listingId) {
+      conditions.push(eq(pickupTasks.listingId, query.listingId));
     }
 
     if (query.status) {
@@ -930,6 +937,7 @@ export async function registerPickupTaskRoutes(
           authenticate,
           requireRole(
             'volunteer',
+            'donor',
             'ngo_coordinator',
             'community_kitchen',
             'org_admin',

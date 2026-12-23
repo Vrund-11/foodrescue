@@ -2,7 +2,7 @@
 
 > Base path: `/api/v1`. Generated OpenAPI 3.1 served at `/docs` (Swagger UI) and `/openapi.json` via `@fastify/swagger` + `fastify-type-provider-zod`.
 > References: [DATA-MODEL.md](./DATA-MODEL.md), [DECISIONS.md](./DECISIONS.md), [MATCHING-AND-FOOD-SAFETY.md](./MATCHING-AND-FOOD-SAFETY.md).
-> **Status:** Contract specification (endpoints not yet implemented).
+> **Status:** Implemented (`apps/api`, OpenAPI 3.1 served at `/openapi.json` & `/docs`).
 
 ## 1. Cross-Cutting Rules
 

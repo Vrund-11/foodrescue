@@ -15,7 +15,7 @@ FoodRescue coordinates surplus food from restaurants, hostels, caterers, and eve
 
 ## Screenshots
 
-Captured from the live React + Fastify + PostgreSQL 16 + OpenStreetMap stack using seeded development data.
+Captured from the live React + Fastify + PostgreSQL 16 + Leaflet stack using seeded development data.
 
 ### Landing & Coordination Preview (`1440x900`)
 ![FoodRescue Landing Page](./docs/images/landing.png)
@@ -50,6 +50,7 @@ Captured from the live React + Fastify + PostgreSQL 16 + OpenStreetMap stack usi
 | [PERFORMANCE.md](./docs/PERFORMANCE.md) | Performance targets, seed profile, k6 methodology, benchmark template |
 | [load-test-report.md](./docs/performance/load-test-report.md) | Measured CI benchmarks (`EXPLAIN ANALYZE`, k6 smoke & contention, E2E, Vitest) |
 | [MATCHING-AND-FOOD-SAFETY.md](./docs/MATCHING-AND-FOOD-SAFETY.md) | Weighted advisory matching formula, hard gates, allergen & declaration rules |
+| [GAP-AUDIT-AND-REMEDIATION.md](./docs/GAP-AUDIT-AND-REMEDIATION.md) | Functional, API, UI, and operational gap audit & remediation tracker |
 | [foodrescue-prd-techspec.md](./docs/foodrescue-prd-techspec.md) | Original full product and technical specification |
 
 ---
@@ -112,7 +113,7 @@ Copy `.env.example` to `.env` for local development. Full validation rules live 
 | `S3_REGION` / `S3_FORCE_PATH_STYLE` | `us-east-1` / `true` | S3 client region and path-style addressing |
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `minioadmin` / `minioadmin` | Dev-only MinIO credentials (forbidden in production) |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_FROM` | `127.0.0.1` / `1025` / `noreply@foodrescue.local` | Mailpit SMTP capture for worker notifications |
-| `TILE_URL` | `https://tile.openstreetmap.org/{z}/{x}/{y}.png` | OpenStreetMap tile URL for Leaflet |
+| `TILE_URL` / `VITE_TILE_URL` | `https://tile.openstreetmap.de/{z}/{x}/{y}.png` | OpenStreetMap DE basemap tile URL for Leaflet & CSP (with OSM-FR failover) |
 | `MIN_PUBLISH_BUFFER_MIN` | `15` | Minimum minutes before expiry required to publish |
 | `MIN_PICKUP_BUFFER_MIN` | `30` | Hard-gate pickup buffer before expiry |
 | `REQUIRE_DELIVERY_PROOF` | `true` | Require verified handoff proof upload before delivery |
@@ -196,12 +197,16 @@ pnpm infra:down
 | Platform Admin | `platform@foodrescue.example` | FoodRescue Platform | `RescueDev123!` |
 
 End-to-end rescue workflow (automated in [e2e/foodrescue-e2e.spec.ts](./e2e/foodrescue-e2e.spec.ts)):
-1. **Donor** signs in at `/login`, opens `/listings/new`, fills food quantity/unit, storage condition, expiry & pickup window, allergen disclosure, optional photo, and accepts the mandatory food-safety declaration before publishing.
-2. **HopeKitchen NGO** and **South Pantry Community Kitchen** open the published listing (exact donor address and phone stay redacted until reservation).
+1. **Donor** signs in at `/login`, opens `/listings/new`, fills food quantity/unit, storage condition, expiry & pickup window, allergen disclosure, optional photo (presigned MinIO PUT with multipart `/photo-upload` offline fallback + preview), and accepts the mandatory food-safety declaration before publishing; published listings can be edited (`PATCH`) or withdrawn (`/withdraw`), and drafts deleted.
+2. **HopeKitchen NGO** and **South Pantry Community Kitchen** browse `/listings` (OpenStreetMap DE basemap with automatic OpenStreetMap France failover), open the published listing (exact donor address and phone stay redacted until reservation), and track claimed listings under the **My Reservations** tab (`/recipient/reservations`).
 3. Both submit `POST /api/v1/listings/:id/reserve` concurrently — PostgreSQL atomic row locking guarantees one receives `201 Created` (unlocking exact pickup address/contact) and the contender receives `409 Conflict`.
-4. **NGO Coordinator** assigns the seeded volunteer (`volunteer@hopekitchen.example`) to the pickup task.
-5. **Volunteer** opens `/pickups` on a `375x812` mobile viewport, steps through `Accept -> Arrived -> Collected`, uploads a handoff proof image directly to MinIO via presigned URL (with SHA-256 checksum verification), and marks `Delivered`.
-6. **Donor** confirms closure (`closed`) and verifies unit-grouped rescued totals and independent donor meal estimates on `/impact`.
+4. **NGO Coordinator** assigns or reassigns volunteers (`volunteer@hopekitchen.example`) on the pickup task from `/listings/:id` or `/pickups/:taskId`.
+5. **Volunteer** opens `/pickups` on a `375x812` mobile viewport, steps through `Accept -> Arrived -> Collected`, uploads a handoff proof image directly to MinIO via presigned URL (with SHA-256 verification and multipart `/proofs/upload` offline fallback + thumbnail preview), and marks `Delivered`.
+6. **Donor** confirms closure (`closed`) or files a dispute/pickup failure, and verifies unit-grouped rescued totals and independent donor meal estimates on `/impact`.
+
+Additional workspace capabilities:
+- **Account & Team Onboarding:** Switch active organisation/role on `/profile`, manage org settings/members/audit (`/org/settings`, `/org/members`, `/org/audit`), and accept team invitations via `/accept-invite`.
+- **Platform Admin (`/admin`):** Manage dynamic food categories (`/api/v1/admin/categories`), inspect exceptions/audit logs, and inspect/replay dead-letter jobs (`/api/v1/admin/dlq`).
 
 ---
 
@@ -228,4 +233,4 @@ Measured in GitHub Actions CI (`ubuntu-latest`, run `51319065552`) against live 
 - **MinIO bucket `foodrescue-proofs` missing**: `pnpm infra:up` runs the `minio-init` service in [infra/docker-compose.yml](./infra/docker-compose.yml) to create the bucket automatically; re-run `docker compose -f infra/docker-compose.yml up -d minio-init` if MinIO was reset.
 - **`401 Unauthorized` after browser refresh or login**: Verify `CORS_ORIGINS` includes the exact frontend origin (e.g. `http://localhost:5173` or `http://localhost:5174`), `COOKIE_SECURE=false` on local HTTP, and `VITE_API_BASE_URL` points to the running API.
 - **SSE live status indicator disconnected**: Check Redis is running (`REDIS_URL`), `apps/worker` is running to relay outbox events, and `sse_events` retention hasn't expired (>24h).
-- **OpenStreetMap tiles blank**: Verify outbound internet access to `tile.openstreetmap.org` or change `TILE_URL` in `.env`; list cards and forms remain usable without map tiles.
+- **Map tiles blank or blocked**: `LeafletMap` defaults to `tile.openstreetmap.de` (`VITE_TILE_URL` / `TILE_URL`) with automatic failover to `{s}.tile.openstreetmap.fr/osmfr` after tile errors; set `TILE_URL` and `VITE_TILE_URL` in `.env` to another accessible XYZ tile endpoint if needed (list cards and forms remain usable without map tiles).

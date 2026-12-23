@@ -10,7 +10,6 @@ function collectErrors(page: Page, options?: { allowUnauth401?: boolean }) {
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
       const text = msg.text();
-      if (text.includes('tile.openstreetmap.org')) return;
       if (options?.allowUnauth401 && text.includes('status of 401')) return;
       consoleErrors.push(text);
     }
@@ -210,7 +209,7 @@ async function mockFoodRescueApi(
     if (path === `/pickup-tasks/${taskId}/proofs`) {
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: [] }) });
     }
-    if (path === '/volunteers/me/availability') {
+    if (path === '/volunteers/availability') {
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: [] }) });
     }
     if (path === `/organisations/${orgId}`) {

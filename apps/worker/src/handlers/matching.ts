@@ -444,8 +444,9 @@ export function scoreVolunteerMatches(params: {
       const startMin = parseHhMmToMinutes(slot.startTime);
       const endMin = parseHhMmToMinutes(slot.endTime);
       if (startMin === null || endMin === null) return false;
+      const effectiveEnd = endMin === 23 * 60 + 59 ? 24 * 60 : endMin;
       const reqEnd = pickupEndLocal.weekday === pickupLocal.weekday ? pickupEndLocal.minutes : 24 * 60;
-      return startMin <= pickupLocal.minutes && endMin >= reqEnd;
+      return startMin <= pickupLocal.minutes && effectiveEnd >= reqEnd;
     });
 
     if (!matchingSlot) {

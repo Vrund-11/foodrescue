@@ -5,19 +5,22 @@ import {
   Download,
   FileText,
   Layers,
+  Plus,
+  RefreshCw,
+  ServerCrash,
   Shield,
   Users,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiErrorBanner } from '../components/ApiErrorBanner.js';
 import { ExpiryBadge } from '../components/ExpiryBadge.js';
 import { api, API_BASE } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { formatDateTimeShort, formatListingStatus } from '../lib/format.js';
-import type { CategoryConfigItem } from '../types/api.js';
+import type { AnyListing, CategoryConfigItem } from '../types/api.js';
 
-type AdminTab = 'overview' | 'orgs' | 'users' | 'categories' | 'audit';
+type AdminTab = 'overview' | 'orgs' | 'users' | 'categories' | 'audit' | 'dlq';
 
 export default function AdminPage() {
   const { session } = useAuth();
@@ -36,8 +39,19 @@ export default function AdminPage() {
   const [actionReason, setActionReason] = useState('');
 
   const [categoriesDraft, setCategoriesDraft] = useState<CategoryConfigItem[]>([]);
-  const [auditCursor, setAuditCursor] = useState<string | undefined>(undefined);
+  const [newCatSlug, setNewCatSlug] = useState('');
+  const [newCatLabel, setNewCatLabel] = useState('');
+  const [newCatBuffer, setNewCatBuffer] = useState(30);
+
+  const [auditCursorStack, setAuditCursorStack] = useState<(string | undefined)[]>([undefined]);
+  const currentAuditCursor = auditCursorStack[auditCursorStack.length - 1];
+
+  const [exportFrom, setExportFrom] = useState('');
+  const [exportTo, setExportTo] = useState('');
+  const [exportFormat, setExportFormat] = useState<'csv' | 'json'>('csv');
   const [exportError, setExportError] = useState<string | null>(null);
+
+  const [selectedException, setSelectedException] = useState<AnyListing | null>(null);
 
   const donationsQuery = useQuery({
     queryKey: ['dashboard', 'donations', 'admin'],
@@ -49,6 +63,12 @@ export default function AdminPage() {
     queryKey: ['admin', 'exceptions'],
     queryFn: () => api.adminExceptions(),
     enabled: Boolean(session) && tab === 'overview',
+  });
+
+  const exceptionAuditQuery = useQuery({
+    queryKey: ['admin', 'exception-audit', selectedException?.id],
+    queryFn: () => api.adminAudit(undefined, selectedException!.id),
+    enabled: Boolean(session && selectedException),
   });
 
   const orgsQuery = useQuery({
@@ -70,9 +90,15 @@ export default function AdminPage() {
   });
 
   const auditQuery = useQuery({
-    queryKey: ['admin', 'audit', auditCursor],
-    queryFn: () => api.adminAudit(auditCursor),
+    queryKey: ['admin', 'audit', currentAuditCursor],
+    queryFn: () => api.adminAudit(currentAuditCursor),
     enabled: Boolean(session) && tab === 'audit',
+  });
+
+  const dlqQuery = useQuery({
+    queryKey: ['admin', 'dlq'],
+    queryFn: () => api.adminListDlq(),
+    enabled: Boolean(session) && tab === 'dlq',
   });
 
   useEffect(() => {
@@ -105,13 +131,49 @@ export default function AdminPage() {
     mutationFn: () => api.adminPutCategories(categoriesDraft),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['admin', 'categories'] });
+      void queryClient.invalidateQueries({ queryKey: ['categories'] });
     },
   });
 
-  const handleExportCsv = async () => {
+  const createCategoryMutation = useMutation({
+    mutationFn: () =>
+      api.adminCreateCategory({
+        slug: newCatSlug.trim().toLowerCase(),
+        label: newCatLabel.trim(),
+        minPickupBufferMinutes: newCatBuffer,
+        isActive: true,
+      }),
+    onSuccess: () => {
+      setNewCatSlug('');
+      setNewCatLabel('');
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'categories'] });
+      void queryClient.invalidateQueries({ queryKey: ['categories'] });
+    },
+  });
+
+  const deactivateCategoryMutation = useMutation({
+    mutationFn: (slug: string) => api.adminDeactivateCategory(slug),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'categories'] });
+      void queryClient.invalidateQueries({ queryKey: ['categories'] });
+    },
+  });
+
+  const replayDlqMutation = useMutation({
+    mutationFn: (id: string) => api.adminReplayDlq(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'dlq'] });
+    },
+  });
+
+  const handleExport = async () => {
     setExportError(null);
     try {
-      const res = await fetch(`${API_BASE}/admin/exports/impact?format=csv`, {
+      const params = new URLSearchParams({ format: exportFormat });
+      if (exportFrom) params.set('from', new Date(`${exportFrom}T00:00:00.000Z`).toISOString());
+      if (exportTo) params.set('to', new Date(`${exportTo}T23:59:59.999Z`).toISOString());
+
+      const res = await fetch(`${API_BASE}/admin/exports/impact?${params.toString()}`, {
         credentials: 'include',
       });
       if (!res.ok) {
@@ -121,7 +183,7 @@ export default function AdminPage() {
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = `foodrescue-impact-anonymised-${new Date().toISOString().slice(0, 10)}.csv`;
+      anchor.download = `foodrescue-impact-anonymised-${new Date().toISOString().slice(0, 10)}.${exportFormat}`;
       anchor.click();
       URL.revokeObjectURL(url);
     } catch (err) {
@@ -143,9 +205,13 @@ export default function AdminPage() {
     usersQuery.error ??
     categoriesQuery.error ??
     auditQuery.error ??
+    dlqQuery.error ??
     orgStatusMutation.error ??
     userStatusMutation.error ??
-    saveCategoriesMutation.error;
+    saveCategoriesMutation.error ??
+    createCategoryMutation.error ??
+    deactivateCategoryMutation.error ??
+    replayDlqMutation.error;
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
@@ -156,19 +222,44 @@ export default function AdminPage() {
             <span>Platform Administration</span>
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Cross-org operations, moderation, category safety buffers, audit trail, and anonymised
-            impact export.
+            Cross-org operations, moderation, category safety buffers, DLQ replay, audit trail,
+            and anonymised impact export.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleExportCsv()}
-          className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border-2 border-[#2563EB] bg-white px-4 py-2 text-xs font-bold text-[#2563EB] hover:bg-[#EFF6FF]"
-        >
-          <Download className="h-4 w-4" aria-hidden="true" />
-          <span>Export Anonymised CSV</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="date"
+            aria-label="Export from date"
+            value={exportFrom}
+            onChange={(e) => setExportFrom(e.target.value)}
+            className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+          />
+          <input
+            type="date"
+            aria-label="Export to date"
+            value={exportTo}
+            onChange={(e) => setExportTo(e.target.value)}
+            className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs"
+          />
+          <select
+            aria-label="Export format"
+            value={exportFormat}
+            onChange={(e) => setExportFormat(e.target.value as 'csv' | 'json')}
+            className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold"
+          >
+            <option value="csv">CSV</option>
+            <option value="json">JSON</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => void handleExport()}
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border-2 border-[#2563EB] bg-white px-4 py-2 text-xs font-bold text-[#2563EB] hover:bg-[#EFF6FF]"
+          >
+            <Download className="h-4 w-4" aria-hidden="true" />
+            <span>Export Anonymised {exportFormat.toUpperCase()}</span>
+          </button>
+        </div>
       </div>
 
       <p className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 text-xs text-slate-800">
@@ -192,6 +283,7 @@ export default function AdminPage() {
             { id: 'users', label: 'Users', icon: Users },
             { id: 'categories', label: 'Categories', icon: Layers },
             { id: 'audit', label: 'Audit Trail', icon: FileText },
+            { id: 'dlq', label: 'Dead Letter Queue', icon: ServerCrash },
           ] as const
         ).map((item) => {
           const Icon = item.icon;
@@ -260,12 +352,51 @@ export default function AdminPage() {
                         {item.donorDisplayName} · {formatListingStatus(item.status)}
                       </p>
                     </div>
-                    <ExpiryBadge expiresAt={item.expiresAt} compact />
+                    <div className="flex items-center gap-2">
+                      <ExpiryBadge expiresAt={item.expiresAt} compact />
+                      <button
+                        type="button"
+                        onClick={() => setSelectedException(item)}
+                        className="min-h-[36px] rounded-md border border-[#2563EB] px-2.5 py-1 text-xs font-semibold text-[#2563EB] hover:bg-[#EFF6FF]"
+                      >
+                        Inspect Timeline
+                      </button>
+                    </div>
                   </li>
                 ))}
               </ul>
             )}
           </section>
+
+          {selectedException ? (
+            <section className="rounded-xl border border-[#BFDBFE] bg-[#EFF6FF]/40 p-6">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-950">
+                  Exception Timeline: {selectedException.title}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setSelectedException(null)}
+                  className="text-xs font-semibold text-slate-600 hover:underline"
+                >
+                  Close drawer
+                </button>
+              </div>
+              <ul className="mt-3 space-y-2">
+                {(exceptionAuditQuery.data?.data ?? []).map((evt) => (
+                  <li key={evt.id} className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs">
+                    <div className="flex justify-between font-mono">
+                      <span className="font-bold text-[#1E40AF]">{evt.eventType}</span>
+                      <span className="text-slate-500">{formatDateTimeShort(evt.createdAt)}</span>
+                    </div>
+                    <p className="mt-1 font-mono text-[11px] text-slate-600">
+                      {JSON.stringify(evt.payloadJson)}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
         </div>
       ) : null}
 
@@ -379,11 +510,57 @@ export default function AdminPage() {
             </button>
           </div>
 
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              createCategoryMutation.mutate();
+            }}
+            className="grid gap-3 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF]/60 p-3 sm:grid-cols-4"
+          >
+            <input
+              type="text"
+              required
+              minLength={2}
+              aria-label="New category slug"
+              placeholder="slug (e.g. snacks)"
+              value={newCatSlug}
+              onChange={(e) => setNewCatSlug(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs"
+            />
+            <input
+              type="text"
+              required
+              minLength={2}
+              aria-label="New category label"
+              placeholder="Display label"
+              value={newCatLabel}
+              onChange={(e) => setNewCatLabel(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+            />
+            <input
+              type="number"
+              min={5}
+              max={240}
+              aria-label="New category buffer minutes"
+              value={newCatBuffer}
+              onChange={(e) => setNewCatBuffer(Number(e.target.value))}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm tabular-nums"
+            />
+            <button
+              type="submit"
+              disabled={createCategoryMutation.isPending}
+              className="inline-flex min-h-[38px] items-center justify-center gap-1 rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-bold text-white"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Add Category</span>
+            </button>
+          </form>
+
           <div className="space-y-2">
             {categoriesDraft.map((cat, idx) => (
               <div
                 key={cat.slug}
-                className="grid items-center gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-4"
+                className="grid items-center gap-3 rounded-lg border border-slate-200 p-3 sm:grid-cols-5"
               >
                 <span className="font-mono text-xs font-semibold text-slate-700">{cat.slug}</span>
                 <input
@@ -429,6 +606,17 @@ export default function AdminPage() {
                   />
                   <span>Active</span>
                 </label>
+                {cat.isActive ? (
+                  <button
+                    type="button"
+                    onClick={() => deactivateCategoryMutation.mutate(cat.slug)}
+                    className="rounded border border-red-200 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-50"
+                  >
+                    Deactivate
+                  </button>
+                ) : (
+                  <span className="text-xs text-slate-400">Inactive</span>
+                )}
               </div>
             ))}
           </div>
@@ -437,7 +625,33 @@ export default function AdminPage() {
 
       {tab === 'audit' ? (
         <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-6">
-          <h2 className="text-base font-bold text-slate-950">Immutable Impact &amp; Audit Events</h2>
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-bold text-slate-950">
+              Immutable Impact &amp; Audit Events (Page {auditCursorStack.length})
+            </h2>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={auditCursorStack.length <= 1}
+                onClick={() => setAuditCursorStack((prev) => prev.slice(0, -1))}
+                className="min-h-[38px] rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-bold text-slate-700 disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={!auditQuery.data?.hasMore || !auditQuery.data?.nextCursor}
+                onClick={() => {
+                  if (auditQuery.data?.nextCursor) {
+                    setAuditCursorStack((prev) => [...prev, auditQuery.data!.nextCursor!]);
+                  }
+                }}
+                className="min-h-[38px] rounded-lg border border-[#2563EB] px-3 py-1.5 text-xs font-bold text-[#2563EB] disabled:opacity-40"
+              >
+                Next page
+              </button>
+            </div>
+          </div>
           <ul className="space-y-2">
             {(auditQuery.data?.data ?? []).map((evt) => (
               <li
@@ -456,16 +670,53 @@ export default function AdminPage() {
               </li>
             ))}
           </ul>
+        </section>
+      ) : null}
 
-          {auditQuery.data?.hasMore && auditQuery.data.nextCursor ? (
+      {tab === 'dlq' ? (
+        <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-6">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-bold text-slate-950">Worker Dead Letter Queue</h2>
             <button
               type="button"
-              onClick={() => setAuditCursor(auditQuery.data!.nextCursor!)}
-              className="min-h-[40px] rounded-lg border border-[#2563EB] px-4 py-2 text-xs font-bold text-[#2563EB]"
+              onClick={() => void dlqQuery.refetch()}
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-slate-700"
             >
-              Next page
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Refresh</span>
             </button>
-          ) : null}
+          </div>
+          {(dlqQuery.data?.data ?? []).length === 0 ? (
+            <p className="text-sm text-slate-600">No dead-letter jobs recorded.</p>
+          ) : (
+            <ul className="space-y-2">
+              {(dlqQuery.data?.data ?? []).map((job) => (
+                <li
+                  key={job.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 p-4 text-xs"
+                >
+                  <div className="space-y-1">
+                    <p className="font-mono font-bold text-slate-950">
+                      {job.queueName} · {job.jobName}
+                    </p>
+                    <p className="text-red-700">{job.errorMessage}</p>
+                    <p className="text-slate-500">
+                      Failed {formatDateTimeShort(job.failedAt)} · Attempts: {job.attemptsMade}
+                      {job.replayedAt ? ` · Replayed ${formatDateTimeShort(job.replayedAt)}` : ''}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={replayDlqMutation.isPending}
+                    onClick={() => replayDlqMutation.mutate(job.id)}
+                    className="min-h-[38px] rounded-lg bg-[#2563EB] px-3.5 py-1.5 text-xs font-bold text-white"
+                  >
+                    Replay Job
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       ) : null}
 

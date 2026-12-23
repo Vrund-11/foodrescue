@@ -26,10 +26,25 @@ export default function AvailabilityPage() {
   const queryClient = useQueryClient();
   const [slots, setSlots] = useState<AvailabilitySlotDto[]>(defaultWeekSlots);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const isOrgAdmin =
+    session?.activeRole === 'org_admin' || session?.activeRole === 'platform_admin';
+  const [selectedVolunteerId, setSelectedVolunteerId] = useState<string>('');
+
+  const membersQuery = useQuery({
+    queryKey: ['org-members', session?.activeOrganisationId],
+    queryFn: () => api.listMembers(session!.activeOrganisationId),
+    enabled: Boolean(session && isOrgAdmin),
+  });
+
+  const volunteers = (membersQuery.data?.data ?? []).filter(
+    (m) => m.role === 'volunteer' && m.status === 'active',
+  );
+  const targetVolunteerId = isOrgAdmin ? selectedVolunteerId || undefined : undefined;
 
   const availQuery = useQuery({
-    queryKey: ['availability', session?.user.id, session?.activeOrganisationId],
-    queryFn: () => api.getAvailability(),
+    queryKey: ['availability', session?.user.id, session?.activeOrganisationId, targetVolunteerId],
+    queryFn: () => api.getAvailability(targetVolunteerId),
     enabled: Boolean(session),
   });
 
@@ -80,6 +95,7 @@ export default function AvailabilityPage() {
           zoneId: s.zoneId || null,
           isActive: s.isActive,
         })),
+        targetVolunteerId,
       ),
     onSuccess: () => {
       setSavedNotice(true);
@@ -88,8 +104,22 @@ export default function AvailabilityPage() {
     },
   });
 
+  const handleSave = () => {
+    setValidationError(null);
+    for (const slot of slots) {
+      if (!slot.isActive) continue;
+      if (normalizeTimeInput(slot.endTime) <= normalizeTimeInput(slot.startTime)) {
+        const day = WEEKDAY_LABELS[slot.weekday] ?? `Day ${slot.weekday}`;
+        setValidationError(`${day}: End time must be strictly after start time.`);
+        return;
+      }
+    }
+    saveMutation.mutate();
+  };
+
   const updateSlot = (weekday: number, patch: Partial<AvailabilitySlotDto>) => {
     setSavedNotice(false);
+    setValidationError(null);
     setSlots((prev) => prev.map((s) => (s.weekday === weekday ? { ...s, ...patch } : s)));
   };
 
@@ -112,13 +142,40 @@ export default function AvailabilityPage() {
         <button
           type="button"
           disabled={saveMutation.isPending || availQuery.isLoading}
-          onClick={() => saveMutation.mutate()}
+          onClick={handleSave}
           className="inline-flex min-h-[48px] items-center gap-2 rounded-lg bg-[#EA580C] px-5 py-2.5 text-sm font-bold text-black hover:opacity-90 disabled:opacity-60"
         >
           <Save className="h-4 w-4" aria-hidden="true" />
           <span>{saveMutation.isPending ? 'Saving...' : 'Save Schedule'}</span>
         </button>
       </div>
+
+      {isOrgAdmin ? (
+        <div className="rounded-xl border border-slate-200 bg-white p-4">
+          <label htmlFor="avail-vol-filter" className="block text-xs font-semibold text-slate-700">
+            Manage volunteer schedule
+          </label>
+          <select
+            id="avail-vol-filter"
+            value={selectedVolunteerId}
+            onChange={(e) => setSelectedVolunteerId(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+          >
+            <option value="">All / own organisation view</option>
+            {volunteers.map((v) => (
+              <option key={v.userId} value={v.userId}>
+                {v.fullName} ({v.email})
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
+
+      {validationError ? (
+        <div role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3.5 text-sm font-semibold text-red-900">
+          {validationError}
+        </div>
+      ) : null}
 
       {savedNotice ? (
         <div

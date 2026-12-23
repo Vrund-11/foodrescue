@@ -19,6 +19,7 @@ import type {
   CategoryConfigItem,
   DashboardDonationsDto,
   DashboardImpactDto,
+  DlqJobRow,
   ListingFilters,
   MatchRecommendationDto,
   NotificationDto,
@@ -211,10 +212,21 @@ export const api = {
     apiRequest<AuthResponseDto>('/auth/register', { method: 'POST', body: input, skipRefresh: true }),
   logout: () =>
     apiRequest<{ ok: true }>('/auth/logout', { method: 'POST', skipRefresh: true }),
-  switchOrg: (organisationId: string) =>
+  switchOrg: (organisationId: string, opts?: { membershipId?: string; role?: string }) =>
     apiRequest<AuthResponseDto>('/auth/switch-org', {
       method: 'POST',
-      body: { organisationId },
+      body: { organisationId, ...opts },
+    }),
+  acceptInvitation: (payload: {
+    membershipId: string;
+    inviteToken: string;
+    password?: string;
+    fullName?: string;
+  }) =>
+    apiRequest<AuthResponseDto>('/auth/invitations/accept', {
+      method: 'POST',
+      body: payload,
+      skipRefresh: true,
     }),
 
   // Meta
@@ -226,6 +238,8 @@ export const api = {
       units: string[];
       storageConditions: string[];
       safetyDisclaimer: string;
+      requireDeliveryProof: boolean;
+      uploadMaxBytes: number;
     }>('/meta', { skipRefresh: true }),
 
   // Listings
@@ -243,17 +257,46 @@ export const api = {
           : undefined,
       expires_before: filters.expires_before,
       mine: filters.mine,
+      claimedByMe: filters.claimedByMe,
       cursor: filters.cursor,
       limit: filters.limit,
     });
     return apiRequest<PaginatedResponse<AnyListing>>(`/listings${qs}`);
   },
+  listReservations: (status?: 'active' | 'cancelled' | 'fulfilled' | 'expired') =>
+    apiRequest<{ data: Array<{ reservation: ReservationDto; listing: AnyListing }> }>(
+      `/reservations${toQueryString({ status, limit: 40 })}`,
+    ),
   getListing: (listingId: string) => apiRequest<AnyListing>(`/listings/${listingId}`),
   createListing: (payload: CreateListingPayload, idempotencyKey?: string) =>
     apiRequest<ListingDto>('/listings', {
       method: 'POST',
       body: payload,
       idempotencyKey: idempotencyKey ?? generateIdempotencyKey(),
+    }),
+  updateListing: (
+    listingId: string,
+    payload: Partial<CreateListingPayload> & { expectedVersion: number },
+  ) =>
+    apiRequest<ListingDto>(`/listings/${listingId}`, {
+      method: 'PATCH',
+      body: payload,
+    }),
+  deleteListing: (listingId: string) =>
+    apiRequest<{ deleted: boolean; id: string }>(`/listings/${listingId}`, {
+      method: 'DELETE',
+    }),
+  withdrawListing: (listingId: string, reason: string | undefined, idempotencyKey: string) =>
+    apiRequest<ListingDto>(`/listings/${listingId}/withdraw`, {
+      method: 'POST',
+      body: reason ? { reason } : {},
+      idempotencyKey,
+    }),
+  disputeListing: (listingId: string, reason: string, idempotencyKey: string) =>
+    apiRequest<ListingDto>(`/listings/${listingId}/dispute`, {
+      method: 'POST',
+      body: { reason },
+      idempotencyKey,
     }),
   publishListing: (listingId: string, expectedVersion?: number, idempotencyKey?: string) =>
     apiRequest<ListingDto>(`/listings/${listingId}/publish`, {
@@ -306,6 +349,33 @@ export const api = {
       body: payload,
       idempotencyKey,
     }),
+  uploadListingPhotoMultipart: async (listingId: string, file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    const headers: Record<string, string> = {};
+    if (activeOrgHeader) {
+      headers['X-Organisation-Id'] = activeOrgHeader;
+    }
+    const res = await fetch(`${API_BASE}/listings/${listingId}/photo-upload`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: form,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return (await res.json()) as {
+      objectKey: string;
+      mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+      byteSize: number;
+      checksumSha256: string;
+    };
+  },
+  getListingPhotoDownloadUrl: (listingId: string) =>
+    apiRequest<{ objectKey: string; downloadUrl: string; expiresInSeconds: number }>(
+      `/listings/${listingId}/photo-download-url`,
+    ),
   closeListing: (listingId: string, idempotencyKey: string) =>
     apiRequest<ListingDto>(`/listings/${listingId}/close`, {
       method: 'POST',
@@ -321,17 +391,22 @@ export const api = {
 
   // Matching
   getListingMatches: (listingId: string) =>
-    apiRequest<{ listingId: string; advisoryOnly: true; data: MatchRecommendationDto[] }>(
-      `/listings/${listingId}/matches`,
-    ),
+    apiRequest<{
+      listingId: string;
+      advisoryOnly: true;
+      diagnosticReason?: string | null;
+      data: MatchRecommendationDto[];
+    }>(`/listings/${listingId}/matches`),
   refreshListingMatches: (listingId: string) =>
-    apiRequest<{ listingId: string; advisoryOnly: true; data: MatchRecommendationDto[] }>(
-      `/listings/${listingId}/matches/refresh`,
-      {
-        method: 'POST',
-        body: {},
-      },
-    ),
+    apiRequest<{
+      listingId: string;
+      advisoryOnly: true;
+      diagnosticReason?: string | null;
+      data: MatchRecommendationDto[];
+    }>(`/listings/${listingId}/matches/refresh`, {
+      method: 'POST',
+      body: {},
+    }),
 
   // Pickup Tasks & Proofs
   assignPickupTask: (
@@ -344,10 +419,19 @@ export const api = {
       body: payload,
       idempotencyKey,
     }),
-  listVolunteerPickupTasks: (cursor?: string) =>
-    apiRequest<PaginatedResponse<PickupTaskDto>>(
-      `/volunteers/pickup-tasks${toQueryString({ cursor, limit: 30 })}`,
-    ),
+  listVolunteerPickupTasks: (cursorOrParams?: string | { cursor?: string; listingId?: string }) => {
+    const opts =
+      typeof cursorOrParams === 'string'
+        ? { cursor: cursorOrParams }
+        : (cursorOrParams ?? {});
+    return apiRequest<PaginatedResponse<PickupTaskDto>>(
+      `/volunteers/pickup-tasks${toQueryString({
+        cursor: opts.cursor,
+        listingId: opts.listingId,
+        limit: 30,
+      })}`,
+    );
+  },
   getPickupTask: (taskId: string) =>
     apiRequest<{ task: PickupTaskDto }>(`/pickup-tasks/${taskId}`),
   listTaskProofs: (taskId: string) =>
@@ -414,6 +498,33 @@ export const api = {
       body: { checksumSha256 },
       idempotencyKey,
     }),
+  uploadProofMultipart: async (
+    taskId: string,
+    file: File,
+    type: 'pickup_photo' | 'delivery_photo' | 'listing_photo' | 'safety_doc' | 'temp_log' = 'delivery_photo',
+  ) => {
+    const form = new FormData();
+    form.append('type', type);
+    form.append('file', file);
+    const headers: Record<string, string> = {};
+    if (activeOrgHeader) {
+      headers['X-Organisation-Id'] = activeOrgHeader;
+    }
+    const res = await fetch(`${API_BASE}/pickup-tasks/${taskId}/proofs/upload`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: form,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return (await res.json()) as { proof: ProofDto };
+  },
+  getProofDownloadUrl: (taskId: string, proofId: string) =>
+    apiRequest<{ downloadUrl: string; expiresInSeconds: number; proof: ProofDto }>(
+      `/pickup-tasks/${taskId}/proofs/${proofId}/download-url`,
+    ),
 
   // Dashboard
   getDashboardDonations: () => apiRequest<DashboardDonationsDto>('/dashboard/donations'),
@@ -421,11 +532,14 @@ export const api = {
     apiRequest<DashboardImpactDto>(`/dashboard/impact${toQueryString({ from, to })}`),
 
   // Availability
-  getAvailability: () => apiRequest<{ data: AvailabilitySlotDto[] }>('/volunteers/availability'),
-  replaceAvailability: (slots: AvailabilitySlotDto[]) =>
+  getAvailability: (volunteerId?: string) =>
+    apiRequest<{ data: AvailabilitySlotDto[] }>(
+      `/volunteers/availability${toQueryString({ volunteerId })}`,
+    ),
+  replaceAvailability: (slots: AvailabilitySlotDto[], volunteerId?: string) =>
     apiRequest<{ data: AvailabilitySlotDto[] }>('/volunteers/availability', {
       method: 'PUT',
-      body: { slots },
+      body: { slots, ...(volunteerId ? { volunteerId } : {}) },
     }),
 
   // Organisations, Members, Zones, Capacity
@@ -444,6 +558,20 @@ export const api = {
   ) =>
     apiRequest<OrgMemberDto>(`/organisations/${organisationId}/members`, {
       method: 'POST',
+      body: payload,
+    }),
+  resendMemberInvite: (organisationId: string, membershipId: string) =>
+    apiRequest<OrgMemberDto>(
+      `/organisations/${organisationId}/members/${membershipId}/resend-invite`,
+      { method: 'POST', body: {} },
+    ),
+  updateMember: (
+    organisationId: string,
+    membershipId: string,
+    payload: { role?: string; status?: string },
+  ) =>
+    apiRequest<OrgMemberDto>(`/organisations/${organisationId}/members/${membershipId}`, {
+      method: 'PATCH',
       body: payload,
     }),
   listZones: (organisationId: string) =>
@@ -503,7 +631,7 @@ export const api = {
   markNotificationRead: (id: string) =>
     apiRequest<NotificationDto>(`/notifications/${id}/read`, { method: 'POST', body: {} }),
 
-  // Admin
+  // Admin & Org Audit
   adminListOrganisations: () =>
     apiRequest<{ data: AdminOrganisationRow[] }>('/admin/organisations'),
   adminUpdateOrgStatus: (id: string, status: 'active' | 'suspended', reason: string) =>
@@ -523,9 +651,21 @@ export const api = {
       method: 'PUT',
       body: { categories },
     }),
+  adminCreateCategory: (category: CategoryConfigItem) =>
+    apiRequest<{ data: CategoryConfigItem[] }>('/admin/categories', {
+      method: 'POST',
+      body: category,
+    }),
+  adminDeactivateCategory: (slug: string) =>
+    apiRequest<{ data: CategoryConfigItem[] }>(`/admin/categories/${encodeURIComponent(slug)}`, {
+      method: 'DELETE',
+    }),
   adminExceptions: () => apiRequest<{ data: AnyListing[] }>('/admin/exceptions'),
-  adminAudit: (cursor?: string) =>
+  adminAudit: (cursor?: string, listingId?: string) =>
     apiRequest<PaginatedResponse<AdminAuditEventDto>>(
-      `/admin/audit${toQueryString({ cursor, limit: 30 })}`,
+      `/admin/audit${toQueryString({ cursor, listingId, limit: 30 })}`,
     ),
+  adminListDlq: () => apiRequest<{ data: DlqJobRow[] }>('/admin/dlq'),
+  adminReplayDlq: (id: string) =>
+    apiRequest<DlqJobRow>(`/admin/dlq/${id}/replay`, { method: 'POST', body: {} }),
 };

@@ -32,6 +32,7 @@ export interface ListingProjectionSource {
   exactAddress: string;
   pickupInstructions: string | null;
   notes: string | null;
+  photoObjectKey?: string | null;
   status: ListingStatus;
   version: number;
   publishedAt: Date | null;
@@ -108,6 +109,7 @@ export function projectListing(
     latitude: authorizedForAddress ? listing.latitude : roundCoord3(listing.latitude),
     longitude: authorizedForAddress ? listing.longitude : roundCoord3(listing.longitude),
     coarseAreaLabel: listing.coarseAreaLabel,
+    photoObjectKey: listing.photoObjectKey ?? null,
     status: listing.status,
     version: listing.version,
     publishedAt: listing.publishedAt ? listing.publishedAt.toISOString() : null,

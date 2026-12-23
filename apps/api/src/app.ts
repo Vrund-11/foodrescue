@@ -101,13 +101,30 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<{
 
   const allowedOrigins = parseCorsOrigins(env.CORS_ORIGINS);
   const s3Origin = new URL(env.S3_ENDPOINT).origin;
-  const tileOrigin = env.TILE_URL.startsWith('http') ? new URL(env.TILE_URL).origin : "'self'";
+  const tileImgOrigins = new Set<string>([
+    'https://tile.openstreetmap.de',
+    'https://*.tile.openstreetmap.fr',
+    'https://*.tile.openstreetmap.org',
+  ]);
+  for (const rawTileUrl of [env.TILE_URL, env.VITE_TILE_URL]) {
+    if (!rawTileUrl || !rawTileUrl.startsWith('http')) continue;
+    const expanded = rawTileUrl.includes('{s}')
+      ? ['a', 'b', 'c', 'd'].map((sub) => rawTileUrl.replace(/\{s\}/g, sub))
+      : [rawTileUrl];
+    for (const candidate of expanded) {
+      try {
+        tileImgOrigins.add(new URL(candidate.replace(/\{[a-zA-Z]+\}/g, '0')).origin);
+      } catch {
+        // Ignore unparseable custom tile template
+      }
+    }
+  }
 
   await app.register(helmet, {
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        imgSrc: ["'self'", 'data:', s3Origin, tileOrigin],
+        imgSrc: ["'self'", 'data:', s3Origin, ...tileImgOrigins],
         connectSrc: ["'self'", s3Origin, ...allowedOrigins],
       },
     },
@@ -259,6 +276,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<{
                 units: z.array(z.string()),
                 storageConditions: z.array(z.string()),
                 safetyDisclaimer: z.string(),
+                requireDeliveryProof: z.boolean(),
+                uploadMaxBytes: z.number().int(),
               }),
             },
           },
@@ -270,6 +289,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<{
           units: [...UNIT_ENUM],
           storageConditions: [...STORAGE_CONDITION_ENUM],
           safetyDisclaimer: FOOD_SAFETY_DISCLAIMER,
+          requireDeliveryProof: env.REQUIRE_DELIVERY_PROOF,
+          uploadMaxBytes: env.UPLOAD_MAX_BYTES,
         }),
       );
 

@@ -1,7 +1,7 @@
 # FoodRescue — Product Requirements Document (PRD)
 
 > Source authority: [foodrescue-prd-techspec.md](./foodrescue-prd-techspec.md) > [ANTIGRAVITY-INSTRUCTIONS.md](../../ANTIGRAVITY-INSTRUCTIONS.md) > [00-build-playbook.md](../../00-build-playbook.md). Conflicts recorded in [DECISIONS.md](./DECISIONS.md).
-> **Status:** Spec phase; no application code implemented.
+> **Status:** Implemented (MVP complete; see [GAP-AUDIT-AND-REMEDIATION.md](./GAP-AUDIT-AND-REMEDIATION.md)).
 
 ## 1. Problem Statement
 

@@ -13,7 +13,7 @@ import {
   resolveReservationCancelOutcome,
   uuidSchema,
 } from '@foodrescue/contracts';
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Redis } from 'ioredis';
@@ -66,6 +66,75 @@ export async function registerReservationRoutes(
   const { db, env, redis } = deps;
   const typedApp = app.withTypeProvider<ZodTypeProvider>();
   const { authenticate, requireRole } = createAuthGuards(db, env);
+
+  typedApp.get(
+    '/reservations',
+    {
+      preHandler: [
+        authenticate,
+        requireRole('ngo_coordinator', 'community_kitchen', 'org_admin', 'platform_admin'),
+      ],
+      schema: {
+        tags: ['reservations'],
+        querystring: z.object({
+          status: z.enum(['active', 'cancelled', 'fulfilled', 'expired']).optional(),
+          limit: z.coerce.number().int().min(1).max(100).default(40),
+        }),
+        response: {
+          200: z.object({
+            data: z.array(
+              z.object({
+                reservation: reservationDtoSchema,
+                listing: z.union([listingDtoSchema, redactedListingDtoSchema]),
+              }),
+            ),
+          }),
+        },
+      },
+    },
+    async (request, reply) => {
+      const auth = request.auth!;
+      const { status, limit } = request.query;
+      const conditions = [
+        eq(reservations.recipientOrganisationId, auth.activeOrganisationId),
+        isNull(foodListings.deletedAt),
+        ...(status ? [eq(reservations.status, status)] : []),
+      ];
+
+      const rows = await db
+        .select({
+          reservation: reservations,
+          listing: foodListings,
+          donorOrg: {
+            id: organisations.id,
+            name: organisations.name,
+            type: organisations.type,
+            publicDisplayName: organisations.publicDisplayName,
+            contactPhone: organisations.contactPhone,
+            contactEmail: organisations.contactEmail,
+          },
+        })
+        .from(reservations)
+        .innerJoin(foodListings, eq(reservations.listingId, foodListings.id))
+        .innerJoin(organisations, eq(foodListings.organisationId, organisations.id))
+        .where(and(...conditions))
+        .orderBy(desc(reservations.reservedAt))
+        .limit(limit);
+
+      return reply.status(200).send({
+        data: rows.map(({ reservation, listing, donorOrg }) => ({
+          reservation: formatReservation(reservation),
+          listing: projectListing(listing, donorOrg, {
+            userId: auth.userId,
+            activeOrganisationId: auth.activeOrganisationId,
+            activeRole: auth.activeRole,
+            activeReservationOrgId:
+              reservation.status === 'active' ? reservation.recipientOrganisationId : null,
+          }),
+        })),
+      });
+    },
+  );
 
   typedApp.post(
     '/listings/:listingId/reserve',

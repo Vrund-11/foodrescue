@@ -110,6 +110,7 @@ export const OUTBOX_EVENT_TYPES = {
   PICKUP_REMINDER: 'pickup.reminder',
   PICKUP_MISSED: 'pickup.missed',
   PICKUP_ESCALATED: 'pickup.escalated',
+  ORGANISATION_MEMBER_INVITED: 'organisation.member_invited',
 } as const;
 export type OutboxEventType = (typeof OUTBOX_EVENT_TYPES)[keyof typeof OUTBOX_EVENT_TYPES];
 

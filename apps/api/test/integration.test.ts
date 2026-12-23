@@ -931,7 +931,40 @@ describe('Live PostgreSQL Integration: Zones, Capacity, Listings, Lifecycle, Pro
     });
     expect(adminExport.statusCode).toBe(200);
     expect(adminExport.headers['content-type']).toContain('text/csv');
-  });
+
+    // ClaimedByMe & GET /reservations returns NGO's claimed listings
+    const claimedList = await app.inject({
+      method: 'GET',
+      url: '/api/v1/listings?claimedByMe=true',
+      headers: { cookie: ngoCookies },
+    });
+    expect(claimedList.statusCode).toBe(200);
+    expect(claimedList.json().data.some((l: { id: string }) => l.id === listing1Id)).toBe(true);
+
+    const resList = await app.inject({
+      method: 'GET',
+      url: '/api/v1/reservations',
+      headers: { cookie: ngoCookies },
+    });
+    expect(resList.statusCode).toBe(200);
+    expect(resList.json().data.some((r: { listing: { id: string } }) => r.listing.id === listing1Id)).toBe(true);
+
+    // Dynamic categories accessible to all auth users & DLQ endpoints restricted to platform_admin
+    const catAuthRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/categories',
+      headers: { cookie: donorCookies },
+    });
+    expect(catAuthRes.statusCode).toBe(200);
+    expect(catAuthRes.json().data.some((c: { slug: string }) => c.slug === 'beverages')).toBe(true);
+
+    const dlqRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/dlq',
+      headers: { cookie: platformAdmin.cookies },
+    });
+    expect(dlqRes.statusCode).toBe(200);
+  }, 15_000);
 
   it('streams SSE with Last-Event-ID replay, cross-org isolation, snapshot_required, and JWT exp close', async (ctx) => {
     if (!dbAvailable || !app || !db) {

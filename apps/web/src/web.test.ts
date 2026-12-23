@@ -135,4 +135,12 @@ describe('@foodrescue/web', () => {
     expect(k1.length).toBeGreaterThan(8);
     expect(k1).not.toBe(k2);
   });
+
+  it('rejects non-image/non-pdf MIME types cleanly via shared MIME allowlists', async () => {
+    const { ALLOWED_IMAGE_MIMES, ALLOWED_PROOF_MIMES } = await import('./lib/format.js');
+    expect(ALLOWED_IMAGE_MIMES).toEqual(['image/jpeg', 'image/png', 'image/webp']);
+    expect(ALLOWED_PROOF_MIMES).toContain('application/pdf');
+    expect(ALLOWED_PROOF_MIMES).not.toContain('text/html');
+    expect(ALLOWED_IMAGE_MIMES).not.toContain('image/svg+xml');
+  });
 });
