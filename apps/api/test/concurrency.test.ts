@@ -21,7 +21,7 @@ import {
   reservations,
   users,
 } from '../src/db/schema/index.js';
-import { hashPassword } from '../src/plugins/auth.js';
+import { ACCESS_COOKIE_NAME, hashPassword, signAccessToken } from '../src/plugins/auth.js';
 import { extractCookies, loginAs } from './helpers.js';
 
 describe('Concurrency & Race Condition Suite (PG16 FOR UPDATE & Partial Unique Indexes)', () => {
@@ -168,8 +168,16 @@ describe('Concurrency & Race Condition Suite (PG16 FOR UPDATE & Partial Unique I
         status: 'active',
       });
 
-      const login = await loginAs(app, email, 'RaceTest!Password2026');
-      ngoCookies.push(login.cookies);
+      const token = await signAccessToken(
+        {
+          sub: user!.id,
+          orgId: org!.id,
+          role: 'ngo_coordinator',
+          tv: 1,
+        },
+        env.JWT_ACCESS_SECRET,
+      );
+      ngoCookies.push(`${ACCESS_COOKIE_NAME}=${token}`);
     }
 
     // Fire 20 parallel reservations
@@ -233,8 +241,26 @@ describe('Concurrency & Race Condition Suite (PG16 FOR UPDATE & Partial Unique I
       return;
     }
 
-    const donor = await loginAs(app, 'donor@harvestbistro.example');
-    const ngo = await loginAs(app, 'coordinator@hopekitchen.example');
+    const donorToken = await signAccessToken(
+      {
+        sub: '22222222-2222-4222-8222-222222222201',
+        orgId: '11111111-1111-4111-8111-111111111101',
+        role: 'donor',
+        tv: 1,
+      },
+      env.JWT_ACCESS_SECRET,
+    );
+    const ngoToken = await signAccessToken(
+      {
+        sub: '22222222-2222-4222-8222-222222222202',
+        orgId: '11111111-1111-4111-8111-111111111102',
+        role: 'ngo_coordinator',
+        tv: 1,
+      },
+      env.JWT_ACCESS_SECRET,
+    );
+    const donor = { cookies: `${ACCESS_COOKIE_NAME}=${donorToken}` };
+    const ngo = { cookies: `${ACCESS_COOKIE_NAME}=${ngoToken}` };
     const ts = Date.now();
     const now = Date.now();
 
@@ -369,10 +395,46 @@ describe('Concurrency & Race Condition Suite (PG16 FOR UPDATE & Partial Unique I
       return;
     }
 
-    const donor = await loginAs(app, 'donor@harvestbistro.example');
-    const coord = await loginAs(app, 'coordinator@hopekitchen.example');
-    const orgAdmin = await loginAs(app, 'orgadmin@hopekitchen.example');
-    const volA = await loginAs(app, 'volunteer@hopekitchen.example');
+    const donorToken = await signAccessToken(
+      {
+        sub: '22222222-2222-4222-8222-222222222201',
+        orgId: '11111111-1111-4111-8111-111111111101',
+        role: 'donor',
+        tv: 1,
+      },
+      env.JWT_ACCESS_SECRET,
+    );
+    const coordToken = await signAccessToken(
+      {
+        sub: '22222222-2222-4222-8222-222222222202',
+        orgId: '11111111-1111-4111-8111-111111111102',
+        role: 'ngo_coordinator',
+        tv: 1,
+      },
+      env.JWT_ACCESS_SECRET,
+    );
+    const orgAdminToken = await signAccessToken(
+      {
+        sub: '22222222-2222-4222-8222-222222222205',
+        orgId: '11111111-1111-4111-8111-111111111102',
+        role: 'org_admin',
+        tv: 1,
+      },
+      env.JWT_ACCESS_SECRET,
+    );
+    const volAToken = await signAccessToken(
+      {
+        sub: '22222222-2222-4222-8222-222222222203',
+        orgId: '11111111-1111-4111-8111-111111111102',
+        role: 'volunteer',
+        tv: 1,
+      },
+      env.JWT_ACCESS_SECRET,
+    );
+    const donor = { cookies: `${ACCESS_COOKIE_NAME}=${donorToken}` };
+    const coord = { cookies: `${ACCESS_COOKIE_NAME}=${coordToken}` };
+    const orgAdmin = { cookies: `${ACCESS_COOKIE_NAME}=${orgAdminToken}` };
+    const volA = { cookies: `${ACCESS_COOKIE_NAME}=${volAToken}` };
     const hopeOrgId = '11111111-1111-4111-8111-111111111102';
     const volAId = '22222222-2222-4222-8222-222222222203';
 

@@ -246,6 +246,11 @@ describe('Live PostgreSQL Integration: Zones, Capacity, Listings, Lifecycle, Pro
     createdOrgIds.push(donorOrgId);
     createdUserIds.push(donorUserId);
 
+    await db
+      .update(organisations)
+      .set({ contactPhone: '+91-99999-00001', contactEmail: `int-donor-${ts}@foodrescue.test` })
+      .where(eq(organisations.id, donorOrgId));
+
     const ngoReg = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/register',
