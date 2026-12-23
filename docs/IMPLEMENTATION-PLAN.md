@@ -1,7 +1,16 @@
 # FoodRescue — Implementation Plan (`IMPLEMENTATION-PLAN.md`)
 
 > Milestones 1–6 aligned with [foodrescue-prd-techspec.md](./foodrescue-prd-techspec.md) (§14), [00-build-playbook.md](../../00-build-playbook.md), and [ANTIGRAVITY-INSTRUCTIONS.md](../../ANTIGRAVITY-INSTRUCTIONS.md).
-> **Current Status:** Documentation/spec phase complete. **Application code not yet implemented — all build checkboxes remain `[ ]`.** Mark `[x]` only with command/test evidence.
+> **Current Status:** Implemented & CI-verified across `M1–M6` in GitHub Actions run `51319065552` (`70/70` Vitest tests, `5/5` Playwright visual/WCAG/live E2E, `5,000` synthetic listings `EXPLAIN ANALYZE`, and k6 smoke + 20-VU reserve contention). Local Windows Docker daemon was offline during M6 verification, so PG16/Redis7/MinIO/k6 runtime verification relies on CI Ubuntu containers.
+>
+> | Milestone | Status |
+> |---|---|
+> | M1 — Foundation, Auth, Orgs & Docker Setup | `[x]` Done (CI verified) |
+> | M2 — Food Listings, Safety Declarations & Search | `[x]` Done (CI verified) |
+> | M3 — Atomic Reservations, Capacity & Pickup State Machine | `[x]` Done (CI verified) |
+> | M4 — Volunteer Assignment, Proofs, Workers & Notifications | `[x]` Done (CI verified) |
+> | M5 — Advisory Matching, Leaflet Maps, SSE & Dashboards | `[x]` Done (CI verified) |
+> | M6 — E2E, Accessibility, 5k Seed/EXPLAIN & k6 Contention | `[x]` Done (5k CI verified; 50k/500-VU local soak deferred) |
 
 ## Authority & Decision Log Reference
 

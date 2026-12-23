@@ -1,7 +1,6 @@
 # FoodRescue
 
-> **Status: Documentation / specification phase — application code not yet implemented.**
-> Figures in performance docs are unmeasured portfolio targets. No automated tests, benchmarks, or deployments have been executed yet.
+> **Status:** Implemented across `apps/{api,web,worker}` and `packages/{config,contracts,ui}` (`v1.0.0-rc1`). CI verified in GitHub Actions run `51319065552` (`70/70` Vitest tests, `5/5` Playwright visual/WCAG/live-E2E tests, `EXPLAIN ANALYZE` on 5,000 listings, and k6 smoke + 20-VU reserve contention). Local Windows verification covered unit tests and production builds; PG16/Redis7/MinIO integration and E2E runtime tests executed in CI Linux containers due to offline Windows Docker daemon. Measured benchmarks live in [docs/performance/load-test-report.md](./docs/performance/load-test-report.md).
 
 FoodRescue coordinates surplus food from restaurants, hostels, caterers, and events with NGOs, community kitchens, and volunteers before expiry. Coordination and logistics platform only — **does not assure food safety** or replace local regulations or professional inspection.
 
@@ -103,13 +102,12 @@ Local URLs (once built): Web `http://localhost:5173`, API `http://localhost:3000
 
 | Role | Email | Org | Password (dev-only) |
 |---|---|---|---|
-| Donor | `donor@demo.local` | Annapurna Bistro | `DevOnly!Food1` |
-| NGO Coordinator (A) | `ngo.a@demo.local` | HopePlate NGO | `DevOnly!Food1` |
-| NGO Coordinator (B) | `ngo.b@demo.local` | CityCare Relief | `DevOnly!Food1` |
-| Community Kitchen | `kitchen@demo.local` | Northside Kitchen | `DevOnly!Food1` |
-| Volunteer | `vol1@demo.local` | HopePlate NGO | `DevOnly!Food1` |
-| Organisation Admin | `admin.ngo@demo.local` | HopePlate NGO | `DevOnly!Food1` |
-| Platform Admin | `platform@demo.local` | FoodRescue Platform | `DevOnly!Food1` |
+| Donor | `donor@harvestbistro.example` | Harvest Bistro | `RescueDev123!` |
+| NGO Coordinator (A) | `coordinator@hopekitchen.example` | HopeKitchen NGO | `RescueDev123!` |
+| Community Kitchen (B) | `kitchen@southpantry.example` | South Pantry | `RescueDev123!` |
+| Volunteer | `volunteer@hopekitchen.example` | HopeKitchen NGO | `RescueDev123!` |
+| Organisation Admin | `orgadmin@hopekitchen.example` | HopeKitchen NGO | `RescueDev123!` |
+| Platform Admin | `platform@foodrescue.example` | FoodRescue Platform | `RescueDev123!` |
 
 Walkthrough:
 1. Donor logs in, creates listing with mandatory food-safety declaration + expiry + allergens, publishes.
