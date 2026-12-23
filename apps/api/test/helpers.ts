@@ -84,6 +84,13 @@ export async function startMockS3Server(): Promise<MockS3Server> {
       return;
     }
 
+    if (req.method === 'DELETE') {
+      objects.delete(key);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     res.writeHead(405);
     res.end();
   });

@@ -74,11 +74,12 @@ export async function withIdempotency<T extends Record<string, unknown>>(params:
   db: DbClient;
   request: FastifyRequest;
   reply: FastifyReply;
-  routePath: string;
+  routePath?: string;
   required?: boolean;
   handler: () => Promise<IdempotentResult<T>>;
 }): Promise<T> {
   const { db, request, reply, routePath, required = true, handler } = params;
+  const scopedRoutePath = (request.url.split('?')[0] || routePath || '/').trim();
   const key = extractIdempotencyKey(request, required);
   if (!key) {
     const result = await handler();
@@ -104,7 +105,7 @@ export async function withIdempotency<T extends Record<string, unknown>>(params:
     orgId ? eq(idempotencyKeys.organisationId, orgId) : isNull(idempotencyKeys.organisationId),
     eq(idempotencyKeys.idempotencyKey, key),
     eq(idempotencyKeys.httpMethod, method),
-    eq(idempotencyKeys.routePath, routePath),
+    eq(idempotencyKeys.routePath, scopedRoutePath),
   );
 
   // Prune expired record for this key if present
@@ -117,7 +118,7 @@ export async function withIdempotency<T extends Record<string, unknown>>(params:
       userId,
       idempotencyKey: key,
       httpMethod: method,
-      routePath,
+      routePath: scopedRoutePath,
       requestHash,
       lockedUntil,
       expiresAt,
@@ -181,7 +182,7 @@ export async function withIdempotency<T extends Record<string, unknown>>(params:
           userId,
           idempotencyKey: key,
           httpMethod: method,
-          routePath,
+          routePath: scopedRoutePath,
           requestHash,
           lockedUntil,
           expiresAt,

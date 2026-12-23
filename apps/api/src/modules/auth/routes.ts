@@ -32,8 +32,17 @@ import {
   resolveAuthFromRequest,
   setAuthCookies,
   signAccessToken,
+  verifyInviteToken,
   verifyPassword,
 } from '../../plugins/auth.js';
+
+let dummyPasswordHashPromise: Promise<string> | null = null;
+function getDummyPasswordHash(): Promise<string> {
+  if (!dummyPasswordHashPromise) {
+    dummyPasswordHashPromise = hashPassword('DummyRescue!TimingGuard2026');
+  }
+  return dummyPasswordHashPromise;
+}
 
 function defaultRoleForOrgType(type: Exclude<OrgType, 'platform'>): OrgRole {
   if (type === 'donor') return 'donor';
@@ -220,17 +229,14 @@ export async function registerAuthRoutes(
         .where(and(eq(users.email, emailNormalized), isNull(users.deletedAt)))
         .limit(1);
 
-      if (!user) {
+      const hashToVerify = user?.passwordHash ?? (await getDummyPasswordHash());
+      const validPassword = await verifyPassword(hashToVerify, password);
+      if (!user || !validPassword) {
         throw new AppError(401, ERROR_CODES.UNAUTHORIZED, 'Invalid email or password.');
       }
 
       if (user.status !== 'active') {
         throw new AppError(403, ERROR_CODES.ACCOUNT_SUSPENDED, 'User account is suspended.');
-      }
-
-      const validPassword = await verifyPassword(user.passwordHash, password);
-      if (!validPassword) {
-        throw new AppError(401, ERROR_CODES.UNAUTHORIZED, 'Invalid email or password.');
       }
 
       const activeMemberships = await loadActiveMemberships(db, user.id);
@@ -374,6 +380,42 @@ export async function registerAuthRoutes(
           return { kind: 'suspended' as const };
         }
 
+        const activeMemberships = await tx
+          .select({
+            id: memberships.id,
+            organisationId: memberships.organisationId,
+            organisationName: organisations.name,
+            organisationType: organisations.type,
+            organisationStatus: organisations.status,
+            role: memberships.role,
+            status: memberships.status,
+          })
+          .from(memberships)
+          .innerJoin(organisations, eq(memberships.organisationId, organisations.id))
+          .where(
+            and(
+              eq(memberships.userId, user.id),
+              eq(memberships.status, 'active'),
+              isNull(memberships.deletedAt),
+              eq(organisations.status, 'active'),
+              isNull(organisations.deletedAt),
+            ),
+          );
+
+        if (activeMemberships.length === 0) {
+          return { kind: 'no_memberships' as const };
+        }
+
+        const requestedOrgHeader = request.headers['x-organisation-id'];
+        const requestedOrgId =
+          typeof requestedOrgHeader === 'string' && requestedOrgHeader.trim().length > 0
+            ? requestedOrgHeader.trim()
+            : null;
+        const selected =
+          (requestedOrgId
+            ? activeMemberships.find((m) => m.organisationId === requestedOrgId)
+            : undefined) ?? activeMemberships[0]!;
+
         const [newSession] = await tx
           .insert(refreshSessions)
           .values({
@@ -398,7 +440,7 @@ export async function registerAuthRoutes(
           })
           .where(eq(refreshSessions.id, session.id));
 
-        return { kind: 'ok' as const, user };
+        return { kind: 'ok' as const, user, activeMemberships, selected };
       });
 
       if (outcome.kind === 'reused') {
@@ -424,8 +466,7 @@ export async function registerAuthRoutes(
         throw new AppError(403, ERROR_CODES.ACCOUNT_SUSPENDED, 'User account is suspended.');
       }
 
-      const activeMemberships = await loadActiveMemberships(db, outcome.user.id);
-      if (activeMemberships.length === 0) {
+      if (outcome.kind === 'no_memberships') {
         clearAuthCookies(reply, env);
         throw new AppError(
           403,
@@ -434,19 +475,7 @@ export async function registerAuthRoutes(
         );
       }
 
-      const requestedOrgId = request.headers['x-organisation-id'];
-      const selected =
-        typeof requestedOrgId === 'string'
-          ? activeMemberships.find((m) => m.organisationId === requestedOrgId)
-          : activeMemberships[0];
-
-      if (!selected) {
-        throw new AppError(
-          404,
-          ERROR_CODES.NOT_FOUND,
-          'Organisation not found for current user.',
-        );
-      }
+      const { activeMemberships, selected } = outcome;
 
       const accessToken = await signAccessToken(
         {
@@ -478,12 +507,10 @@ export async function registerAuthRoutes(
   typedApp.post(
     '/auth/logout',
     {
-      preHandler: authenticate,
       schema: {
         tags: ['auth'],
         response: {
           200: z.object({ ok: z.literal(true) }),
-          401: errorEnvelopeSchema,
         },
       },
     },
@@ -611,7 +638,7 @@ export async function registerAuthRoutes(
       },
     },
     async (request, reply) => {
-      const { membershipId, password, fullName } = request.body;
+      const { membershipId, inviteToken, password, fullName } = request.body;
       const callerAuth = await resolveAuthFromRequest(request, db, env);
       const rawRefreshToken = generateRefreshToken();
       const refreshHash = hashRefreshToken(rawRefreshToken, env.JWT_REFRESH_SECRET);
@@ -655,6 +682,20 @@ export async function registerAuthRoutes(
 
         if (membership.status === 'suspended') {
           throw new AppError(403, ERROR_CODES.ACCOUNT_SUSPENDED, 'Invitation is suspended.');
+        }
+
+        const now = new Date();
+        if (
+          !membership.inviteTokenHash ||
+          !membership.inviteTokenExpiresAt ||
+          membership.inviteTokenExpiresAt.getTime() <= now.getTime() ||
+          !verifyInviteToken(inviteToken, membership.inviteTokenHash, env.JWT_REFRESH_SECRET)
+        ) {
+          throw new AppError(
+            403,
+            ERROR_CODES.FORBIDDEN,
+            'Invalid or expired invitation token.',
+          );
         }
 
         const [user] = await tx
@@ -728,7 +769,12 @@ export async function registerAuthRoutes(
 
         await tx
           .update(memberships)
-          .set({ status: 'active', updatedAt: new Date() })
+          .set({
+            status: 'active',
+            inviteTokenHash: null,
+            inviteTokenExpiresAt: null,
+            updatedAt: new Date(),
+          })
           .where(eq(memberships.id, membership.id));
 
         await tx.insert(refreshSessions).values({

@@ -25,7 +25,9 @@ import type {
   OrgMemberDto,
   PaginatedResponse,
   PickupTaskDto,
+  ProofDto,
   ProofPresignResponse,
+  ReservationDto,
   ReserveListingResponse,
   ZoneDto,
 } from '../types/api.js';
@@ -55,7 +57,8 @@ export interface CreateListingPayload {
   notes?: string | null;
 }
 
-export const API_BASE = '/api/v1';
+export const API_BASE =
+  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') || '/api/v1';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -118,7 +121,7 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
 
 let refreshPromise: Promise<boolean> | null = null;
 
-async function attemptSessionRefresh(): Promise<boolean> {
+export async function attemptSessionRefresh(): Promise<boolean> {
   if (refreshPromise) return refreshPromise;
   refreshPromise = (async () => {
     try {
@@ -265,9 +268,42 @@ export const api = {
       idempotencyKey,
     }),
   cancelReservation: (listingId: string, reason: string, idempotencyKey: string) =>
-    apiRequest<{ ok: boolean }>(`/listings/${listingId}/cancel-reservation`, {
+    apiRequest<{ reservation: ReservationDto; listing: AnyListing }>(
+      `/listings/${listingId}/cancel-reservation`,
+      {
+        method: 'POST',
+        body: { reason },
+        idempotencyKey,
+      },
+    ),
+  presignListingPhoto: (
+    listingId: string,
+    payload: { mimeType: 'image/jpeg' | 'image/png' | 'image/webp'; byteSize: number },
+    idempotencyKey: string,
+  ) =>
+    apiRequest<{
+      objectKey: string;
+      uploadUrl: string;
+      method: 'PUT';
+      expiresInSeconds: number;
+    }>(`/listings/${listingId}/photo-upload-url`, {
       method: 'POST',
-      body: { reason },
+      body: payload,
+      idempotencyKey,
+    }),
+  confirmListingPhoto: (
+    listingId: string,
+    payload: { objectKey: string; mimeType?: 'image/jpeg' | 'image/png' | 'image/webp' },
+    idempotencyKey?: string,
+  ) =>
+    apiRequest<{
+      objectKey: string;
+      mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+      byteSize: number;
+      checksumSha256: string;
+    }>(`/listings/${listingId}/photo-confirm`, {
+      method: 'POST',
+      body: payload,
       idempotencyKey,
     }),
   closeListing: (listingId: string, idempotencyKey: string) =>
@@ -285,12 +321,17 @@ export const api = {
 
   // Matching
   getListingMatches: (listingId: string) =>
-    apiRequest<{ data: MatchRecommendationDto[] }>(`/listings/${listingId}/matches`),
+    apiRequest<{ listingId: string; advisoryOnly: true; data: MatchRecommendationDto[] }>(
+      `/listings/${listingId}/matches`,
+    ),
   refreshListingMatches: (listingId: string) =>
-    apiRequest<{ status: string }>(`/listings/${listingId}/matches/refresh`, {
-      method: 'POST',
-      body: {},
-    }),
+    apiRequest<{ listingId: string; advisoryOnly: true; data: MatchRecommendationDto[] }>(
+      `/listings/${listingId}/matches/refresh`,
+      {
+        method: 'POST',
+        body: {},
+      },
+    ),
 
   // Pickup Tasks & Proofs
   assignPickupTask: (
@@ -298,7 +339,7 @@ export const api = {
     payload: { volunteerId: string; acceptDeadlineMinutes: number },
     idempotencyKey: string,
   ) =>
-    apiRequest<PickupTaskDto>(`/listings/${listingId}/pickup-tasks`, {
+    apiRequest<{ task: PickupTaskDto; listing: AnyListing }>(`/listings/${listingId}/pickup-tasks`, {
       method: 'POST',
       body: payload,
       idempotencyKey,
@@ -307,38 +348,42 @@ export const api = {
     apiRequest<PaginatedResponse<PickupTaskDto>>(
       `/volunteers/pickup-tasks${toQueryString({ cursor, limit: 30 })}`,
     ),
+  getPickupTask: (taskId: string) =>
+    apiRequest<{ task: PickupTaskDto }>(`/pickup-tasks/${taskId}`),
+  listTaskProofs: (taskId: string) =>
+    apiRequest<{ data: ProofDto[] }>(`/pickup-tasks/${taskId}/proofs`),
   acceptPickupTask: (taskId: string, expectedVersion: number, idempotencyKey: string) =>
-    apiRequest<PickupTaskDto>(`/pickup-tasks/${taskId}/accept`, {
+    apiRequest<{ task: PickupTaskDto }>(`/pickup-tasks/${taskId}/accept`, {
       method: 'POST',
       body: { expectedVersion },
       idempotencyKey,
     }),
   rejectPickupTask: (taskId: string, idempotencyKey: string) =>
-    apiRequest<PickupTaskDto>(`/pickup-tasks/${taskId}/reject`, {
+    apiRequest<{ task: PickupTaskDto }>(`/pickup-tasks/${taskId}/reject`, {
       method: 'POST',
       body: {},
       idempotencyKey,
     }),
   arrivePickupTask: (taskId: string, idempotencyKey: string) =>
-    apiRequest<PickupTaskDto>(`/pickup-tasks/${taskId}/arrive`, {
+    apiRequest<{ task: PickupTaskDto }>(`/pickup-tasks/${taskId}/arrive`, {
       method: 'POST',
       body: {},
       idempotencyKey,
     }),
   collectPickupTask: (taskId: string, idempotencyKey: string) =>
-    apiRequest<PickupTaskDto>(`/pickup-tasks/${taskId}/collect`, {
+    apiRequest<{ task: PickupTaskDto }>(`/pickup-tasks/${taskId}/collect`, {
       method: 'POST',
       body: {},
       idempotencyKey,
     }),
   deliverPickupTask: (taskId: string, idempotencyKey: string) =>
-    apiRequest<PickupTaskDto>(`/pickup-tasks/${taskId}/deliver`, {
+    apiRequest<{ task: PickupTaskDto }>(`/pickup-tasks/${taskId}/deliver`, {
       method: 'POST',
       body: {},
       idempotencyKey,
     }),
   failPickupTask: (taskId: string, reason: string, idempotencyKey: string) =>
-    apiRequest<PickupTaskDto>(`/pickup-tasks/${taskId}/fail`, {
+    apiRequest<{ task: PickupTaskDto }>(`/pickup-tasks/${taskId}/fail`, {
       method: 'POST',
       body: { reason },
       idempotencyKey,
@@ -364,7 +409,7 @@ export const api = {
     checksumSha256: string,
     idempotencyKey: string,
   ) =>
-    apiRequest<{ ok: boolean }>(`/pickup-tasks/${taskId}/proofs/${proofId}/confirm`, {
+    apiRequest<{ proof: ProofDto }>(`/pickup-tasks/${taskId}/proofs/${proofId}/confirm`, {
       method: 'POST',
       body: { checksumSha256 },
       idempotencyKey,
@@ -456,7 +501,7 @@ export const api = {
       `/notifications${toQueryString({ unreadOnly: unreadOnly || undefined, cursor, limit: 25 })}`,
     ),
   markNotificationRead: (id: string) =>
-    apiRequest<{ ok: boolean }>(`/notifications/${id}/read`, { method: 'POST', body: {} }),
+    apiRequest<NotificationDto>(`/notifications/${id}/read`, { method: 'POST', body: {} }),
 
   // Admin
   adminListOrganisations: () =>

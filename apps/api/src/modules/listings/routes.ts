@@ -3,6 +3,7 @@ import {
   ALLERGEN_ENUM,
   DECLARATION_TEXT_VERSION,
   ERROR_CODES,
+  OUTBOX_EVENT_TYPES,
   createListingSchema,
   createPaginatedResponseSchema,
   errorEnvelopeSchema,
@@ -43,7 +44,13 @@ import {
 } from '../../lib/matching.js';
 import { publishSseEvents, recordDomainEvents } from '../../lib/outbox.js';
 import { projectListing } from '../../lib/projection.js';
-import { presignS3Url } from '../../lib/upload-verify.js';
+import {
+  presignS3Url,
+  s3DeleteObject,
+  s3GetObject,
+  s3HeadObject,
+  verifyUploadBuffer,
+} from '../../lib/upload-verify.js';
 import { createAuthGuards } from '../../plugins/auth.js';
 
 const listingParamsSchema = z.object({
@@ -774,7 +781,7 @@ export async function registerListingRoutes(
                   {
                     aggregateType: 'food_listing',
                     aggregateId: listingId,
-                    eventType: 'listing.updated',
+                    eventType: OUTBOX_EVENT_TYPES.LISTING_UPDATED,
                     payloadJson: { listingId, version: updated!.version },
                   },
                 ]
@@ -1013,7 +1020,7 @@ export async function registerListingRoutes(
                 {
                   aggregateType: 'food_listing',
                   aggregateId: listingId,
-                  eventType: 'listing.published',
+                  eventType: OUTBOX_EVENT_TYPES.LISTING_PUBLISHED,
                   payloadJson: { listingId, organisationId: listing.organisationId },
                 },
               ],
@@ -1146,8 +1153,8 @@ export async function registerListingRoutes(
                 {
                   aggregateType: 'food_listing',
                   aggregateId: listingId,
-                  eventType: 'listing.closed',
-                  payloadJson: { listingId },
+                  eventType: OUTBOX_EVENT_TYPES.LISTING_CLOSED,
+                  payloadJson: { listingId, organisationId: listing.organisationId },
                 },
               ],
               sse: [
@@ -1299,8 +1306,13 @@ export async function registerListingRoutes(
                 {
                   aggregateType: 'food_listing',
                   aggregateId: listingId,
-                  eventType: 'listing.pickup_failed',
-                  payloadJson: { listingId, reason },
+                  eventType: OUTBOX_EVENT_TYPES.LISTING_PICKUP_FAILED,
+                  payloadJson: {
+                    listingId,
+                    organisationId: listing.organisationId,
+                    recipientOrganisationId: activeRes?.recipientOrganisationId ?? null,
+                    reason,
+                  },
                 },
               ],
               sse: [
@@ -1381,13 +1393,12 @@ export async function registerListingRoutes(
     async (request, reply) => {
       const auth = request.auth!;
       const { listingId } = request.params;
-      const { mimeType } = request.body;
+      const { mimeType, byteSize } = request.body;
 
       return withIdempotency({
         db,
         request,
         reply,
-        routePath: '/api/v1/listings/:listingId/photo-upload-url',
         required: true,
         handler: async () => {
           const [listing] = await db
@@ -1411,8 +1422,138 @@ export async function registerListingRoutes(
             env,
             method: 'PUT',
             objectKey,
+            contentType: mimeType,
+            contentLength: byteSize,
             expiresInSeconds: 300,
           });
+
+          return {
+            status: 200,
+            body: {
+              objectKey,
+              uploadUrl,
+              method: 'PUT' as const,
+              expiresInSeconds: 300,
+            },
+          };
+        },
+      });
+    },
+  );
+
+  typedApp.post(
+    '/listings/:listingId/photo-confirm',
+    {
+      preHandler: [authenticate, requireRole('donor', 'org_admin', 'platform_admin')],
+      schema: {
+        tags: ['listings'],
+        params: listingParamsSchema,
+        body: z
+          .object({
+            objectKey: z.string().min(1).max(512),
+            mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp']).optional(),
+          })
+          .strict(),
+        response: {
+          200: z.object({
+            objectKey: z.string(),
+            mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp']),
+            byteSize: z.number().int(),
+            checksumSha256: z.string(),
+          }),
+          404: errorEnvelopeSchema,
+          413: errorEnvelopeSchema,
+          415: errorEnvelopeSchema,
+          422: errorEnvelopeSchema,
+          503: errorEnvelopeSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const auth = request.auth!;
+      const { listingId } = request.params;
+      const { objectKey, mimeType } = request.body;
+
+      return withIdempotency({
+        db,
+        request,
+        reply,
+        required: false,
+        handler: async () => {
+          const [listing] = await db
+            .select()
+            .from(foodListings)
+            .where(and(eq(foodListings.id, listingId), isNull(foodListings.deletedAt)))
+            .limit(1);
+
+          if (
+            !listing ||
+            (auth.activeRole !== 'platform_admin' &&
+              listing.organisationId !== auth.activeOrganisationId)
+          ) {
+            throw new AppError(404, ERROR_CODES.LISTING_NOT_FOUND, 'Listing not found.');
+          }
+
+          const expectedPrefix = `listings/${listingId}/`;
+          if (!objectKey.startsWith(expectedPrefix) || objectKey.includes('..')) {
+            throw new AppError(
+              422,
+              ERROR_CODES.VALIDATION_ERROR,
+              'Invalid listing photo objectKey.',
+              { field: 'objectKey' },
+            );
+          }
+
+          const head = await s3HeadObject({ env, objectKey });
+          if (!head.exists) {
+            throw new AppError(
+              422,
+              ERROR_CODES.VALIDATION_ERROR,
+              'Listing photo object has not been uploaded to storage yet.',
+            );
+          }
+
+          if (head.contentLength !== null && head.contentLength > env.UPLOAD_MAX_BYTES) {
+            await s3DeleteObject({ env, objectKey }).catch(() => undefined);
+            throw new AppError(
+              413,
+              ERROR_CODES.PAYLOAD_TOO_LARGE,
+              `Uploaded file exceeds maximum size of ${env.UPLOAD_MAX_BYTES} bytes.`,
+            );
+          }
+
+          const headMime = head.contentType?.split(';')[0]?.trim().toLowerCase() ?? null;
+          if (mimeType && headMime && headMime !== mimeType) {
+            await s3DeleteObject({ env, objectKey }).catch(() => undefined);
+            throw new AppError(
+              415,
+              ERROR_CODES.UNSUPPORTED_MEDIA_TYPE,
+              `Uploaded object Content-Type (${headMime}) does not match declared type (${mimeType}).`,
+            );
+          }
+
+          let verified: ReturnType<typeof verifyUploadBuffer>;
+          try {
+            const buf = await s3GetObject({
+              env,
+              objectKey,
+              maxBytes: env.UPLOAD_MAX_BYTES,
+            });
+            verified = verifyUploadBuffer(buf, {
+              declaredMime: mimeType,
+              maxBytes: env.UPLOAD_MAX_BYTES,
+            });
+            if (verified.mimeType === 'application/pdf') {
+              throw new AppError(
+                415,
+                ERROR_CODES.UNSUPPORTED_MEDIA_TYPE,
+                'Listing photo must be JPEG, PNG, or WebP.',
+              );
+            }
+          } catch (err) {
+            await s3DeleteObject({ env, objectKey }).catch(() => undefined);
+            throw err;
+          }
 
           await db
             .update(foodListings)
@@ -1423,9 +1564,9 @@ export async function registerListingRoutes(
             status: 200,
             body: {
               objectKey,
-              uploadUrl,
-              method: 'PUT' as const,
-              expiresInSeconds: 300,
+              mimeType: verified.mimeType as 'image/jpeg' | 'image/png' | 'image/webp',
+              byteSize: verified.byteSize,
+              checksumSha256: verified.checksumSha256,
             },
           };
         },
@@ -1470,42 +1611,61 @@ export async function registerListingRoutes(
         .where(and(eq(reservations.listingId, listingId), eq(reservations.status, 'active')))
         .limit(1);
 
-      const allowed =
-        auth.activeRole === 'platform_admin' ||
-        listing.organisationId === auth.activeOrganisationId ||
-        activeRes?.recipientOrgId === auth.activeOrganisationId ||
-        listing.status === 'published';
+      const isPlatformAdmin = auth.activeRole === 'platform_admin';
+      const isDonorOwner = listing.organisationId === auth.activeOrganisationId;
+      const isReservingOrg = activeRes?.recipientOrgId === auth.activeOrganisationId;
 
-      if (!allowed) {
+      if (!isPlatformAdmin && !isDonorOwner && !isReservingOrg) {
         throw new AppError(404, ERROR_CODES.LISTING_NOT_FOUND, 'Listing not found.');
       }
 
-      const desiredTargetType =
-        listing.status === 'published'
-          ? ('organisation' as const)
-          : listing.status === 'reserved' || listing.status === 'pickup_failed'
-            ? ('volunteer' as const)
-            : undefined;
-
-      let matches = await getStoredMatchesForListing(db, listingId, desiredTargetType);
-      if (
-        matches.length === 0 &&
-        (listing.status === 'published' ||
-          listing.status === 'reserved' ||
-          listing.status === 'pickup_failed')
-      ) {
-        matches = await computeAndStoreMatchesForListing({
-          db,
+      if (listing.status === 'published') {
+        if (!isPlatformAdmin && !isDonorOwner) {
+          throw new AppError(404, ERROR_CODES.LISTING_NOT_FOUND, 'Listing not found.');
+        }
+        let matches = await getStoredMatchesForListing(db, listingId, 'organisation');
+        if (matches.length === 0) {
+          matches = await computeAndStoreMatchesForListing({
+            db,
+            listingId,
+            minPickupBufferMin: env.MIN_PICKUP_BUFFER_MIN,
+          });
+        }
+        return reply.status(200).send({
           listingId,
-          minPickupBufferMin: env.MIN_PICKUP_BUFFER_MIN,
-          targetOrgIdForVolunteers: activeRes?.recipientOrgId,
+          advisoryOnly: true,
+          data: matches,
+        });
+      }
+
+      if (listing.status === 'reserved' || listing.status === 'pickup_failed') {
+        if (!isPlatformAdmin && !isReservingOrg) {
+          return reply.status(200).send({
+            listingId,
+            advisoryOnly: true,
+            data: [],
+          });
+        }
+        let matches = await getStoredMatchesForListing(db, listingId, 'volunteer');
+        if (matches.length === 0) {
+          matches = await computeAndStoreMatchesForListing({
+            db,
+            listingId,
+            minPickupBufferMin: env.MIN_PICKUP_BUFFER_MIN,
+            targetOrgIdForVolunteers: activeRes?.recipientOrgId,
+          });
+        }
+        return reply.status(200).send({
+          listingId,
+          advisoryOnly: true,
+          data: matches,
         });
       }
 
       return reply.status(200).send({
         listingId,
         advisoryOnly: true,
-        data: matches,
+        data: [],
       });
     },
   );
@@ -1537,6 +1697,7 @@ export async function registerListingRoutes(
       },
     },
     async (request, reply) => {
+      const auth = request.auth!;
       const { listingId } = request.params;
       const [listing] = await db
         .select()
@@ -1554,12 +1715,32 @@ export async function registerListingRoutes(
         .where(and(eq(reservations.listingId, listingId), eq(reservations.status, 'active')))
         .limit(1);
 
+      const isPlatformAdmin = auth.activeRole === 'platform_admin';
+      const isDonorOwner = listing.organisationId === auth.activeOrganisationId;
+      const isReservingOrg = activeRes?.recipientOrgId === auth.activeOrganisationId;
+
+      if (!isPlatformAdmin && !isDonorOwner && !isReservingOrg) {
+        throw new AppError(404, ERROR_CODES.LISTING_NOT_FOUND, 'Listing not found.');
+      }
+
       const matches = await computeAndStoreMatchesForListing({
         db,
         listingId,
         minPickupBufferMin: env.MIN_PICKUP_BUFFER_MIN,
         targetOrgIdForVolunteers: activeRes?.recipientOrgId,
       });
+
+      if (
+        (listing.status === 'reserved' || listing.status === 'pickup_failed') &&
+        !isPlatformAdmin &&
+        !isReservingOrg
+      ) {
+        return reply.status(202).send({
+          listingId,
+          advisoryOnly: true,
+          data: [],
+        });
+      }
 
       return reply.status(202).send({
         listingId,

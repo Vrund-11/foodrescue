@@ -41,11 +41,13 @@ export async function startWorker(): Promise<WorkerRuntime> {
     maxRetriesPerRequest: null,
   });
 
+  const isProd = env.NODE_ENV === 'production';
   const transporter = nodemailer.createTransport({
     host: env.SMTP_HOST,
     port: env.SMTP_PORT,
-    secure: false,
-    ignoreTLS: true,
+    secure: isProd && env.SMTP_PORT === 465,
+    requireTLS: isProd,
+    ignoreTLS: !isProd,
   });
 
   const runtimeQueues = createBullQueuesAndWorkers({

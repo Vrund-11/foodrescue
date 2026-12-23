@@ -67,8 +67,8 @@ describe('@foodrescue/config', () => {
         REDIS_URL: 'redis://redis.example.com:6379',
         JWT_ACCESS_SECRET: 'prod-access-secret-at-least-32-chars-long-1234',
         JWT_REFRESH_SECRET: 'prod-refresh-secret-at-least-32-chars-long-1234',
-        CORS_ORIGINS: 'https://app.foodrescue.org',
-        COOKIE_SECURE: 'false',
+        CORS_ORIGINS: '*',
+        COOKIE_SECURE: 'true',
         S3_ENDPOINT: 'https://s3.example.com',
         S3_BUCKET: 'foodrescue-prod',
         S3_ACCESS_KEY: 'prod-key',
@@ -76,7 +76,7 @@ describe('@foodrescue/config', () => {
         SMTP_HOST: 'smtp.example.com',
         SMTP_FROM: 'noreply@foodrescue.org',
       }),
-    ).toThrow(/COOKIE_SECURE/);
+    ).toThrow(/CORS_ORIGINS/);
   });
 
   it('loads valid production env without throwing', () => {

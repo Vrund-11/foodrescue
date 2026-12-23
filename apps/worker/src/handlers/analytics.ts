@@ -1,4 +1,4 @@
-import type { FoodUnit } from '@foodrescue/contracts';
+import type { FoodUnit, SseBroadcastEvent } from '@foodrescue/contracts';
 import type { Logger } from 'pino';
 import { SSE_PUBSUB_CHANNEL, type PoolLike, type RedisLike } from '../types.js';
 
@@ -68,7 +68,16 @@ export async function aggregateDailyImpact(
   let orgFilter = '';
   if (params.organisationId) {
     queryValues.push(params.organisationId);
-    orgFilter = ' AND fl.organisation_id = $3';
+    orgFilter = ` AND (
+      fl.organisation_id = $3
+      OR EXISTS (
+        SELECT 1
+        FROM reservations r
+        WHERE r.listing_id = fl.id
+          AND r.recipient_organisation_id = $3
+          AND r.status IN ('active', 'fulfilled')
+      )
+    )`;
   }
 
   const unitRes = await pool.query<UnitRollupRow>(
@@ -126,16 +135,33 @@ export async function runAnalyticsJob(
   });
 
   if (options.redis) {
-    await options.redis.publish(
-      SSE_PUBSUB_CHANNEL,
-      JSON.stringify({
-        event: 'dashboard.counters_dirty',
-        data: {
-          date: summary.date,
-          organisationId: data.organisationId ?? null,
-        },
-      }),
-    );
+    const payloadJson = {
+      date: summary.date,
+      organisationId: data.organisationId ?? null,
+    };
+    const channelOrgId = data.organisationId ?? null;
+    const platformBroadcast = !channelOrgId;
+
+    const inserted = await pool
+      .query<{ id: number }>(
+        `INSERT INTO sse_events (
+           event_type, channel_org_id, channel_user_id, platform_broadcast, payload_json
+         ) VALUES ('dashboard.counters_dirty', $1, NULL, $2, $3::jsonb)
+         RETURNING id`,
+        [channelOrgId, platformBroadcast, JSON.stringify(payloadJson)],
+      )
+      .catch(() => ({ rows: [] as Array<{ id: number }> }));
+
+    const sseEnvelope: SseBroadcastEvent = {
+      id: Number(inserted.rows[0]?.id ?? Date.now()),
+      eventType: 'dashboard.counters_dirty',
+      channelOrgId,
+      channelUserId: null,
+      platformBroadcast,
+      payloadJson,
+    };
+
+    await options.redis.publish(SSE_PUBSUB_CHANNEL, JSON.stringify(sseEnvelope));
   }
 
   options.logger?.debug({ summary }, 'Daily impact rollup computed');

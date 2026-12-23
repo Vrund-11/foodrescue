@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { hash, verify } from '@node-rs/argon2';
 import { parseCorsOrigins, type AppEnv } from '@foodrescue/config';
 import {
@@ -134,6 +134,27 @@ export function generateRefreshToken(): string {
   return randomBytes(32).toString('base64url');
 }
 
+export function generateInviteToken(): string {
+  return randomBytes(32).toString('base64url');
+}
+
+export function hashInviteToken(token: string, secret: string): string {
+  return createHmac('sha256', secret).update(`invite:${token}`).digest('hex');
+}
+
+export function verifyInviteToken(
+  providedToken: string,
+  expectedHash: string,
+  secret: string,
+): boolean {
+  const actualBuf = Buffer.from(hashInviteToken(providedToken, secret), 'hex');
+  const expectedBuf = Buffer.from(expectedHash, 'hex');
+  if (actualBuf.length !== expectedBuf.length || actualBuf.length === 0) {
+    return false;
+  }
+  return timingSafeEqual(actualBuf, expectedBuf);
+}
+
 export function hashRefreshToken(token: string, secret: string): string {
   return createHmac('sha256', secret).update(token).digest('hex');
 }
@@ -212,7 +233,17 @@ export async function loadActiveMemberships(
 }
 
 export function createCsrfOriginHook(env: AppEnv) {
-  const allowedOrigins = new Set(parseCorsOrigins(env.CORS_ORIGINS));
+  const allowedOrigins = new Set(
+    parseCorsOrigins(env.CORS_ORIGINS)
+      .filter((o) => o !== '*')
+      .map((o) => {
+        try {
+          return new URL(o).origin;
+        } catch {
+          return o;
+        }
+      }),
+  );
   const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
   return async function csrfOriginCheck(request: FastifyRequest): Promise<void> {
@@ -221,12 +252,21 @@ export function createCsrfOriginHook(env: AppEnv) {
     }
     const originHeader = request.headers.origin;
     const refererHeader = request.headers.referer;
+    const secFetchSite = request.headers['sec-fetch-site'];
     const hasAuthCookie = Boolean(
       request.cookies?.[ACCESS_COOKIE_NAME] || request.cookies?.[REFRESH_COOKIE_NAME],
     );
 
+    if (hasAuthCookie && secFetchSite === 'cross-site') {
+      throw new AppError(
+        403,
+        ERROR_CODES.CSRF_ORIGIN_MISMATCH,
+        'Cross-site mutating request blocked.',
+      );
+    }
+
     if (originHeader) {
-      if (!allowedOrigins.has('*') && !allowedOrigins.has(originHeader)) {
+      if (!allowedOrigins.has(originHeader)) {
         throw new AppError(
           403,
           ERROR_CODES.CSRF_ORIGIN_MISMATCH,
@@ -236,10 +276,10 @@ export function createCsrfOriginHook(env: AppEnv) {
       return;
     }
 
-    if (hasAuthCookie && refererHeader) {
+    if (refererHeader && (hasAuthCookie || env.NODE_ENV === 'production')) {
       try {
         const refererOrigin = new URL(refererHeader).origin;
-        if (!allowedOrigins.has('*') && !allowedOrigins.has(refererOrigin)) {
+        if (!allowedOrigins.has(refererOrigin)) {
           throw new AppError(
             403,
             ERROR_CODES.CSRF_ORIGIN_MISMATCH,

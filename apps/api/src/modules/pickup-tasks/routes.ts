@@ -1,6 +1,7 @@
 import type { AppEnv } from '@foodrescue/config';
 import {
   ERROR_CODES,
+  OUTBOX_EVENT_TYPES,
   acceptPickupTaskSchema,
   assignPickupTaskSchema,
   confirmProofSchema,
@@ -11,6 +12,7 @@ import {
   listingDtoSchema,
   pickupStatusSchema,
   pickupTaskDtoSchema,
+  pickMatchingCapacityRow,
   proofDtoSchema,
   proofTypeSchema,
   redactedListingDtoSchema,
@@ -41,11 +43,13 @@ import { publishSseEvents, recordDomainEvents, type DbTx } from '../../lib/outbo
 import { projectListing } from '../../lib/projection.js';
 import {
   presignS3Url,
+  s3DeleteObject,
   s3GetObject,
   s3HeadObject,
   s3PutObject,
   verifyUploadBuffer,
 } from '../../lib/upload-verify.js';
+import { roundCoord3 } from '../../lib/geo.js';
 import { createAuthGuards, type AuthContext } from '../../plugins/auth.js';
 
 const listingParamsSchema = z.object({
@@ -183,6 +187,49 @@ export async function registerPickupTaskRoutes(
   const typedApp = app.withTypeProvider<ZodTypeProvider>();
   const { authenticate, requireRole } = createAuthGuards(db, env);
 
+  async function loadAndLockTaskContext(tx: DbTx, taskId: string) {
+    const [preview] = await tx
+      .select({ listingId: pickupTasks.listingId })
+      .from(pickupTasks)
+      .where(eq(pickupTasks.id, taskId))
+      .limit(1);
+
+    if (!preview) {
+      throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Pickup task not found.');
+    }
+
+    const [listing] = await tx
+      .select()
+      .from(foodListings)
+      .where(eq(foodListings.id, preview.listingId))
+      .for('update')
+      .limit(1);
+
+    if (!listing) {
+      throw new AppError(404, ERROR_CODES.LISTING_NOT_FOUND, 'Listing not found.');
+    }
+
+    const [activeRes] = await tx
+      .select()
+      .from(reservations)
+      .where(and(eq(reservations.listingId, listing.id), eq(reservations.status, 'active')))
+      .for('update')
+      .limit(1);
+
+    const [task] = await tx
+      .select()
+      .from(pickupTasks)
+      .where(eq(pickupTasks.id, taskId))
+      .for('update')
+      .limit(1);
+
+    if (!task) {
+      throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Pickup task not found.');
+    }
+
+    return { listing, activeRes: activeRes ?? null, task };
+  }
+
   async function transitionToCollected(params: {
     tx: DbTx;
     task: typeof pickupTasks.$inferSelect;
@@ -232,8 +279,14 @@ export async function registerPickupTaskRoutes(
         {
           aggregateType: 'pickup_task',
           aggregateId: task.id,
-          eventType: 'pickup_task.collected',
-          payloadJson: { taskId: task.id, listingId: listing.id },
+          eventType: OUTBOX_EVENT_TYPES.PICKUP_TASK_COLLECTED,
+          payloadJson: {
+            taskId: task.id,
+            listingId: listing.id,
+            organisationId: listing.organisationId,
+            recipientOrganisationId: task.recipientOrganisationId,
+            volunteerId: task.volunteerId,
+          },
         },
       ],
       sse: [
@@ -275,7 +328,10 @@ export async function registerPickupTaskRoutes(
 
     if (env.REQUIRE_DELIVERY_PROOF) {
       const [confirmedProof] = await tx
-        .select({ id: handoffProofs.id })
+        .select({
+          id: handoffProofs.id,
+          uploadedBy: handoffProofs.uploadedBy,
+        })
         .from(handoffProofs)
         .where(
           and(
@@ -292,6 +348,32 @@ export async function registerPickupTaskRoutes(
           ERROR_CODES.VALIDATION_ERROR,
           'A confirmed delivery_photo proof is required before marking the task delivered.',
         );
+      }
+
+      if (confirmedProof.uploadedBy !== task.volunteerId) {
+        const [authorizedUploader] = await tx
+          .select({ id: memberships.id })
+          .from(memberships)
+          .where(
+            and(
+              eq(memberships.userId, confirmedProof.uploadedBy),
+              eq(memberships.status, 'active'),
+              isNull(memberships.deletedAt),
+              or(
+                eq(memberships.organisationId, task.recipientOrganisationId),
+                eq(memberships.role, 'platform_admin'),
+              ),
+            ),
+          )
+          .limit(1);
+
+        if (!authorizedUploader) {
+          throw new AppError(
+            422,
+            ERROR_CODES.VALIDATION_ERROR,
+            'Delivery proof must be uploaded by the assigned volunteer, recipient organisation, or platform admin.',
+          );
+        }
       }
     }
 
@@ -316,10 +398,38 @@ export async function registerPickupTaskRoutes(
       .where(eq(foodListings.id, listing.id))
       .returning();
 
-    await tx
+    const [fulfilledRes] = await tx
       .update(reservations)
       .set({ status: 'fulfilled', updatedAt: now })
-      .where(and(eq(reservations.id, task.reservationId), eq(reservations.status, 'active')));
+      .where(and(eq(reservations.id, task.reservationId), eq(reservations.status, 'active')))
+      .returning({ id: reservations.id });
+
+    if (fulfilledRes) {
+      const capRows = await tx
+        .select()
+        .from(recipientCapacities)
+        .where(
+          and(
+            eq(recipientCapacities.organisationId, task.recipientOrganisationId),
+            eq(recipientCapacities.unit, listing.unit),
+          ),
+        )
+        .for('update');
+      const matchingCap = pickMatchingCapacityRow(capRows, {
+        storageCondition: listing.storageCondition,
+        zoneId: listing.zoneId,
+      });
+      if (matchingCap) {
+        const released = Math.max(
+          0,
+          Number(matchingCap.reservedQuantity) - Number(listing.quantity),
+        );
+        await tx
+          .update(recipientCapacities)
+          .set({ reservedQuantity: released.toFixed(3), updatedAt: now })
+          .where(eq(recipientCapacities.id, matchingCap.id));
+      }
+    }
 
     const sseRows = await recordDomainEvents(tx, {
       impact: [
@@ -341,11 +451,13 @@ export async function registerPickupTaskRoutes(
         {
           aggregateType: 'pickup_task',
           aggregateId: task.id,
-          eventType: 'pickup_task.delivered',
+          eventType: OUTBOX_EVENT_TYPES.PICKUP_TASK_DELIVERED,
           payloadJson: {
             taskId: task.id,
             listingId: listing.id,
+            organisationId: listing.organisationId,
             recipientOrganisationId: task.recipientOrganisationId,
+            volunteerId: task.volunteerId,
           },
         },
       ],
@@ -618,11 +730,16 @@ export async function registerPickupTaskRoutes(
                 {
                   aggregateType: 'pickup_task',
                   aggregateId: newTask!.id,
-                  eventType: existingOpenTask ? 'pickup_task.reassigned' : 'pickup_task.assigned',
+                  eventType: existingOpenTask
+                    ? OUTBOX_EVENT_TYPES.PICKUP_TASK_REASSIGNED
+                    : OUTBOX_EVENT_TYPES.PICKUP_TASK_ASSIGNED,
                   payloadJson: {
                     taskId: newTask!.id,
                     listingId,
+                    listingTitle: listing.title,
+                    coarseAreaLabel: listing.coarseAreaLabel,
                     volunteerId,
+                    organisationId: listing.organisationId,
                     recipientOrganisationId: activeRes.recipientOrganisationId,
                   },
                 },
@@ -838,6 +955,134 @@ export async function registerPickupTaskRoutes(
     );
   }
 
+  const taskDetailSchema = myTaskItemSchema.extend({
+    exactAddress: z.string().nullable(),
+    pickupInstructions: z.string().nullable(),
+    latitude: z.number(),
+    longitude: z.number(),
+    donorContact: z
+      .object({
+        organisationName: z.string(),
+        phone: z.string().nullable(),
+        email: z.string().nullable(),
+      })
+      .optional(),
+  });
+
+  typedApp.get(
+    '/pickup-tasks/:taskId',
+    {
+      preHandler: [authenticate],
+      schema: {
+        tags: ['pickup-tasks'],
+        params: taskParamsSchema,
+        response: {
+          200: z.object({ task: taskDetailSchema }),
+          404: errorEnvelopeSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const auth = request.auth!;
+      const { taskId } = request.params;
+      const { task } = await loadAuthorizedTaskForProof(taskId, auth);
+
+      const [listingRow] = await db
+        .select({
+          listing: foodListings,
+          donorOrg: {
+            id: organisations.id,
+            name: organisations.name,
+            type: organisations.type,
+            publicDisplayName: organisations.publicDisplayName,
+            contactPhone: organisations.contactPhone,
+            contactEmail: organisations.contactEmail,
+          },
+        })
+        .from(foodListings)
+        .innerJoin(organisations, eq(foodListings.organisationId, organisations.id))
+        .where(eq(foodListings.id, task.listingId))
+        .limit(1);
+
+      if (!listingRow) {
+        throw new AppError(404, ERROR_CODES.LISTING_NOT_FOUND, 'Listing not found.');
+      }
+
+      const { listing, donorOrg } = listingRow;
+      const isOpen = (OPEN_TASK_STATUSES as readonly string[]).includes(task.status);
+      const isPlatformAdmin = auth.activeRole === 'platform_admin';
+      const isDonorOrg = listing.organisationId === auth.activeOrganisationId;
+      const isAssignedVol = task.volunteerId === auth.userId;
+      const authorizedForDetails = isOpen || isPlatformAdmin || isDonorOrg;
+
+      const lat = authorizedForDetails ? listing.latitude : roundCoord3(listing.latitude);
+      const lng = authorizedForDetails ? listing.longitude : roundCoord3(listing.longitude);
+
+      return reply.status(200).send({
+        task: {
+          ...formatPickupTask(task),
+          exactAddress: authorizedForDetails ? listing.exactAddress : null,
+          pickupInstructions: authorizedForDetails ? listing.pickupInstructions : null,
+          latitude: lat,
+          longitude: lng,
+          ...(authorizedForDetails
+            ? {
+                donorContact: {
+                  organisationName: donorOrg.name,
+                  phone: donorOrg.contactPhone,
+                  email: isAssignedVol && !isDonorOrg && !isPlatformAdmin ? null : donorOrg.contactEmail,
+                },
+              }
+            : {}),
+          listing: {
+            id: listing.id,
+            title: listing.title,
+            category: listing.category,
+            quantity: Number(listing.quantity),
+            unit: listing.unit,
+            storageCondition: listing.storageCondition,
+            expiresAt: listing.expiresAt.toISOString(),
+            pickupStartAt: listing.pickupStartAt.toISOString(),
+            pickupEndAt: listing.pickupEndAt.toISOString(),
+            coarseAreaLabel: listing.coarseAreaLabel,
+            exactAddress: authorizedForDetails ? listing.exactAddress : null,
+            pickupInstructions: authorizedForDetails ? listing.pickupInstructions : null,
+          },
+        },
+      });
+    },
+  );
+
+  typedApp.get(
+    '/pickup-tasks/:taskId/proofs',
+    {
+      preHandler: [authenticate],
+      schema: {
+        tags: ['pickup-tasks', 'proofs'],
+        params: taskParamsSchema,
+        response: {
+          200: z.object({ data: z.array(proofDtoSchema) }),
+          404: errorEnvelopeSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const auth = request.auth!;
+      const { taskId } = request.params;
+      await loadAuthorizedTaskForProof(taskId, auth);
+
+      const rows = await db
+        .select()
+        .from(handoffProofs)
+        .where(eq(handoffProofs.pickupTaskId, taskId))
+        .orderBy(desc(handoffProofs.createdAt));
+
+      return reply.status(200).send({
+        data: rows.map(formatProof),
+      });
+    },
+  );
+
   // 3. Accept task (guards accept-after-reassign race via expectedVersion + status)
   typedApp.post(
     '/pickup-tasks/:taskId/accept',
@@ -870,16 +1115,8 @@ export async function registerPickupTaskRoutes(
         required: true,
         handler: async () => {
           const txResult = await db.transaction(async (tx) => {
-            const [task] = await tx
-              .select()
-              .from(pickupTasks)
-              .where(eq(pickupTasks.id, taskId))
-              .for('update')
-              .limit(1);
+            const { listing, task } = await loadAndLockTaskContext(tx, taskId);
 
-            if (!task) {
-              throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Pickup task not found.');
-            }
             if (
               auth.activeRole !== 'platform_admin' &&
               task.recipientOrganisationId !== auth.activeOrganisationId
@@ -918,15 +1155,8 @@ export async function registerPickupTaskRoutes(
               );
             }
 
-            const [listing] = await tx
-              .select()
-              .from(foodListings)
-              .where(eq(foodListings.id, task.listingId))
-              .for('update')
-              .limit(1);
-
             const now = new Date();
-            if (!listing || listing.expiresAt.getTime() <= now.getTime()) {
+            if (listing.expiresAt.getTime() <= now.getTime()) {
               throw new AppError(410, ERROR_CODES.LISTING_EXPIRED, 'Listing has expired.');
             }
 
@@ -966,8 +1196,14 @@ export async function registerPickupTaskRoutes(
                 {
                   aggregateType: 'pickup_task',
                   aggregateId: taskId,
-                  eventType: 'pickup_task.accepted',
-                  payloadJson: { taskId, listingId: listing.id },
+                  eventType: OUTBOX_EVENT_TYPES.PICKUP_TASK_ACCEPTED,
+                  payloadJson: {
+                    taskId,
+                    listingId: listing.id,
+                    organisationId: listing.organisationId,
+                    recipientOrganisationId: task.recipientOrganisationId,
+                    volunteerId: task.volunteerId,
+                  },
                 },
               ],
               sse: [
@@ -1025,17 +1261,11 @@ export async function registerPickupTaskRoutes(
         required: true,
         handler: async () => {
           const txResult = await db.transaction(async (tx) => {
-            const [task] = await tx
-              .select()
-              .from(pickupTasks)
-              .where(eq(pickupTasks.id, taskId))
-              .for('update')
-              .limit(1);
+            const { listing, task } = await loadAndLockTaskContext(tx, taskId);
 
             if (
-              !task ||
-              (auth.activeRole !== 'platform_admin' &&
-                task.recipientOrganisationId !== auth.activeOrganisationId)
+              auth.activeRole !== 'platform_admin' &&
+              task.recipientOrganisationId !== auth.activeOrganisationId
             ) {
               throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Pickup task not found.');
             }
@@ -1061,13 +1291,6 @@ export async function registerPickupTaskRoutes(
               );
             }
 
-            const [listing] = await tx
-              .select()
-              .from(foodListings)
-              .where(eq(foodListings.id, task.listingId))
-              .for('update')
-              .limit(1);
-
             const now = new Date();
             const [updatedTask] = await tx
               .update(pickupTasks)
@@ -1085,18 +1308,18 @@ export async function registerPickupTaskRoutes(
               .update(foodListings)
               .set({
                 status: 'reserved',
-                version: listing!.version + 1,
+                version: listing.version + 1,
                 updatedAt: now,
               })
-              .where(eq(foodListings.id, listing!.id))
+              .where(eq(foodListings.id, listing.id))
               .returning();
 
             const sseRows = await recordDomainEvents(tx, {
               impact: [
                 {
                   eventKey: `task.rejected:${taskId}`,
-                  listingId: listing!.id,
-                  organisationId: listing!.organisationId,
+                  listingId: listing.id,
+                  organisationId: listing.organisationId,
                   recipientOrganisationId: task.recipientOrganisationId,
                   eventType: 'task.rejected',
                   previousStatus: 'assigned',
@@ -1109,14 +1332,14 @@ export async function registerPickupTaskRoutes(
                 {
                   eventType: 'task.status_changed',
                   channelOrgId: task.recipientOrganisationId,
-                  payloadJson: { taskId, listingId: listing!.id, status: 'rejected' },
+                  payloadJson: { taskId, listingId: listing.id, status: 'rejected' },
                 },
                 {
                   eventType: 'listing.updated',
-                  channelOrgId: listing!.organisationId,
+                  channelOrgId: listing.organisationId,
                   platformBroadcast: true,
                   payloadJson: {
-                    listingId: listing!.id,
+                    listingId: listing.id,
                     status: 'reserved',
                     version: updatedListing!.version,
                   },
@@ -1164,17 +1387,11 @@ export async function registerPickupTaskRoutes(
         required: true,
         handler: async () => {
           const txResult = await db.transaction(async (tx) => {
-            const [task] = await tx
-              .select()
-              .from(pickupTasks)
-              .where(eq(pickupTasks.id, taskId))
-              .for('update')
-              .limit(1);
+            const { listing, task } = await loadAndLockTaskContext(tx, taskId);
 
             if (
-              !task ||
-              (auth.activeRole !== 'platform_admin' &&
-                task.recipientOrganisationId !== auth.activeOrganisationId)
+              auth.activeRole !== 'platform_admin' &&
+              task.recipientOrganisationId !== auth.activeOrganisationId
             ) {
               throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Pickup task not found.');
             }
@@ -1196,15 +1413,8 @@ export async function registerPickupTaskRoutes(
               );
             }
 
-            const [listing] = await tx
-              .select()
-              .from(foodListings)
-              .where(eq(foodListings.id, task.listingId))
-              .for('update')
-              .limit(1);
-
             const now = new Date();
-            if (!listing || listing.expiresAt.getTime() <= now.getTime()) {
+            if (listing.expiresAt.getTime() <= now.getTime()) {
               throw new AppError(410, ERROR_CODES.LISTING_EXPIRED, 'Listing has expired.');
             }
 
@@ -1274,17 +1484,11 @@ export async function registerPickupTaskRoutes(
         required: true,
         handler: async () => {
           const txResult = await db.transaction(async (tx) => {
-            const [task] = await tx
-              .select()
-              .from(pickupTasks)
-              .where(eq(pickupTasks.id, taskId))
-              .for('update')
-              .limit(1);
+            const { listing, task } = await loadAndLockTaskContext(tx, taskId);
 
             if (
-              !task ||
-              (auth.activeRole !== 'platform_admin' &&
-                task.recipientOrganisationId !== auth.activeOrganisationId)
+              auth.activeRole !== 'platform_admin' &&
+              task.recipientOrganisationId !== auth.activeOrganisationId
             ) {
               throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Pickup task not found.');
             }
@@ -1303,15 +1507,8 @@ export async function registerPickupTaskRoutes(
               );
             }
 
-            const [listing] = await tx
-              .select()
-              .from(foodListings)
-              .where(eq(foodListings.id, task.listingId))
-              .for('update')
-              .limit(1);
-
             const now = new Date();
-            if (!listing || listing.expiresAt.getTime() <= now.getTime()) {
+            if (listing.expiresAt.getTime() <= now.getTime()) {
               throw new AppError(410, ERROR_CODES.LISTING_EXPIRED, 'Listing has expired.');
             }
 
@@ -1361,17 +1558,11 @@ export async function registerPickupTaskRoutes(
         required: true,
         handler: async () => {
           const txResult = await db.transaction(async (tx) => {
-            const [task] = await tx
-              .select()
-              .from(pickupTasks)
-              .where(eq(pickupTasks.id, taskId))
-              .for('update')
-              .limit(1);
+            const { listing, task } = await loadAndLockTaskContext(tx, taskId);
 
             if (
-              !task ||
-              (auth.activeRole !== 'platform_admin' &&
-                task.recipientOrganisationId !== auth.activeOrganisationId)
+              auth.activeRole !== 'platform_admin' &&
+              task.recipientOrganisationId !== auth.activeOrganisationId
             ) {
               throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Pickup task not found.');
             }
@@ -1390,17 +1581,10 @@ export async function registerPickupTaskRoutes(
               );
             }
 
-            const [listing] = await tx
-              .select()
-              .from(foodListings)
-              .where(eq(foodListings.id, task.listingId))
-              .for('update')
-              .limit(1);
-
             return transitionToDelivered({
               tx,
               task,
-              listing: listing!,
+              listing,
               actorId: auth.userId,
               now: new Date(),
             });
@@ -1455,27 +1639,7 @@ export async function registerPickupTaskRoutes(
         required: true,
         handler: async () => {
           const txResult = await db.transaction(async (tx) => {
-            const [task] = await tx
-              .select()
-              .from(pickupTasks)
-              .where(eq(pickupTasks.id, taskId))
-              .for('update')
-              .limit(1);
-
-            if (!task) {
-              throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Pickup task not found.');
-            }
-
-            const [listing] = await tx
-              .select()
-              .from(foodListings)
-              .where(eq(foodListings.id, task.listingId))
-              .for('update')
-              .limit(1);
-
-            if (!listing) {
-              throw new AppError(404, ERROR_CODES.LISTING_NOT_FOUND, 'Listing not found.');
-            }
+            const { listing, task } = await loadAndLockTaskContext(tx, taskId);
 
             const isPlatformAdmin = auth.activeRole === 'platform_admin';
             const isDonorOrg = listing.organisationId === auth.activeOrganisationId;
@@ -1578,27 +1742,7 @@ export async function registerPickupTaskRoutes(
         required: true,
         handler: async () => {
           const txResult = await db.transaction(async (tx) => {
-            const [task] = await tx
-              .select()
-              .from(pickupTasks)
-              .where(eq(pickupTasks.id, taskId))
-              .for('update')
-              .limit(1);
-
-            if (!task) {
-              throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Pickup task not found.');
-            }
-
-            const [listing] = await tx
-              .select()
-              .from(foodListings)
-              .where(eq(foodListings.id, task.listingId))
-              .for('update')
-              .limit(1);
-
-            if (!listing) {
-              throw new AppError(404, ERROR_CODES.LISTING_NOT_FOUND, 'Listing not found.');
-            }
+            const { listing, task } = await loadAndLockTaskContext(tx, taskId);
 
             const authorized =
               auth.activeRole === 'platform_admin' ||
@@ -1673,8 +1817,10 @@ export async function registerPickupTaskRoutes(
                   ),
                 )
                 .for('update');
-              const matchingCap =
-                capRows.find((c) => c.storageCondition === listing.storageCondition) ?? capRows[0];
+              const matchingCap = pickMatchingCapacityRow(capRows, {
+                storageCondition: listing.storageCondition,
+                zoneId: listing.zoneId,
+              });
               if (matchingCap) {
                 const released = Math.max(
                   0,
@@ -1708,8 +1854,16 @@ export async function registerPickupTaskRoutes(
                 {
                   aggregateType: 'pickup_task',
                   aggregateId: taskId,
-                  eventType: 'pickup_task.failed',
-                  payloadJson: { taskId, listingId: listing.id, nextListingStatus, reason },
+                  eventType: OUTBOX_EVENT_TYPES.PICKUP_TASK_FAILED,
+                  payloadJson: {
+                    taskId,
+                    listingId: listing.id,
+                    organisationId: listing.organisationId,
+                    recipientOrganisationId: task.recipientOrganisationId,
+                    volunteerId: task.volunteerId,
+                    nextListingStatus,
+                    reason,
+                  },
                 },
               ],
               sse: [
@@ -1848,6 +2002,27 @@ export async function registerPickupTaskRoutes(
             );
           }
 
+          if (type === 'delivery_photo') {
+            if (task.status !== 'collected') {
+              throw new AppError(
+                409,
+                ERROR_CODES.INVALID_STATE_TRANSITION,
+                'delivery_photo proofs can only be uploaded when task is in "collected" status.',
+              );
+            }
+            if (
+              auth.activeRole !== 'platform_admin' &&
+              task.volunteerId !== auth.userId &&
+              task.recipientOrganisationId !== auth.activeOrganisationId
+            ) {
+              throw new AppError(
+                403,
+                ERROR_CODES.FORBIDDEN,
+                'Only the assigned volunteer, recipient organisation, or platform admin can upload delivery_photo proofs.',
+              );
+            }
+          }
+
           if (byteSize > env.UPLOAD_MAX_BYTES) {
             throw new AppError(
               413,
@@ -1862,6 +2037,8 @@ export async function registerPickupTaskRoutes(
             env,
             method: 'PUT',
             objectKey,
+            contentType: mimeType,
+            contentLength: byteSize,
             expiresInSeconds: 300,
           });
 
@@ -1977,7 +2154,17 @@ export async function registerPickupTaskRoutes(
                 'Proof object has not been uploaded to storage yet.',
               );
             }
+            const headContentType = head.contentType?.split(';')[0]?.trim().toLowerCase() ?? null;
+            if (!headContentType || headContentType !== proof.mimeType) {
+              await s3DeleteObject({ env, objectKey: proof.objectKey }).catch(() => undefined);
+              throw new AppError(
+                415,
+                ERROR_CODES.UNSUPPORTED_MEDIA_TYPE,
+                `Uploaded object Content-Type (${headContentType ?? 'missing'}) does not match proof MIME type (${proof.mimeType}).`,
+              );
+            }
             if (head.contentLength !== null && head.contentLength > env.UPLOAD_MAX_BYTES) {
+              await s3DeleteObject({ env, objectKey: proof.objectKey }).catch(() => undefined);
               throw new AppError(
                 413,
                 ERROR_CODES.PAYLOAD_TOO_LARGE,
@@ -1985,31 +2172,40 @@ export async function registerPickupTaskRoutes(
               );
             }
 
-            const buf = await s3GetObject({
-              env,
-              objectKey: proof.objectKey,
-              maxBytes: env.UPLOAD_MAX_BYTES,
-            });
-            const verified = verifyUploadBuffer(buf, {
-              declaredMime: proof.mimeType,
-              maxBytes: env.UPLOAD_MAX_BYTES,
-            });
+            let verified: ReturnType<typeof verifyUploadBuffer>;
+            try {
+              const buf = await s3GetObject({
+                env,
+                objectKey: proof.objectKey,
+                maxBytes: env.UPLOAD_MAX_BYTES,
+              });
+              verified = verifyUploadBuffer(buf, {
+                declaredMime: proof.mimeType,
+                maxBytes: env.UPLOAD_MAX_BYTES,
+              });
 
-            if (verified.byteSize !== proof.byteSize) {
-              throw new AppError(
-                422,
-                ERROR_CODES.VALIDATION_ERROR,
-                'Uploaded file byteSize does not match declared byteSize.',
-              );
-            }
+              if (verified.byteSize !== proof.byteSize) {
+                throw new AppError(
+                  422,
+                  ERROR_CODES.VALIDATION_ERROR,
+                  'Uploaded file byteSize does not match declared byteSize.',
+                );
+              }
 
-            const expectedHash = bodyChecksum ?? proof.checksumSha256;
-            if (verified.checksumSha256 !== proof.checksumSha256 || verified.checksumSha256 !== expectedHash) {
-              throw new AppError(
-                422,
-                ERROR_CODES.VALIDATION_ERROR,
-                'Uploaded file SHA-256 checksum does not match declared checksum.',
-              );
+              const expectedHash = bodyChecksum ?? proof.checksumSha256;
+              if (
+                verified.checksumSha256 !== proof.checksumSha256 ||
+                verified.checksumSha256 !== expectedHash
+              ) {
+                throw new AppError(
+                  422,
+                  ERROR_CODES.VALIDATION_ERROR,
+                  'Uploaded file SHA-256 checksum does not match declared checksum.',
+                );
+              }
+            } catch (err) {
+              await s3DeleteObject({ env, objectKey: proof.objectKey }).catch(() => undefined);
+              throw err;
             }
 
             const [updated] = await db
@@ -2097,6 +2293,27 @@ export async function registerPickupTaskRoutes(
         throw new AppError(422, ERROR_CODES.VALIDATION_ERROR, 'Invalid proof type.');
       }
       const proofType: ProofType = parsedType.data;
+
+      if (proofType === 'delivery_photo') {
+        if (task.status !== 'collected') {
+          throw new AppError(
+            409,
+            ERROR_CODES.INVALID_STATE_TRANSITION,
+            'delivery_photo proofs can only be uploaded when task is in "collected" status.',
+          );
+        }
+        if (
+          auth.activeRole !== 'platform_admin' &&
+          task.volunteerId !== auth.userId &&
+          task.recipientOrganisationId !== auth.activeOrganisationId
+        ) {
+          throw new AppError(
+            403,
+            ERROR_CODES.FORBIDDEN,
+            'Only the assigned volunteer, recipient organisation, or platform admin can upload delivery_photo proofs.',
+          );
+        }
+      }
 
       const chunks: Buffer[] = [];
       let totalBytes = 0;
@@ -2230,6 +2447,8 @@ export async function registerPickupTaskRoutes(
           env,
           method: 'GET',
           objectKey: proof.objectKey,
+          responseContentDisposition: 'attachment',
+          responseContentType: proof.mimeType,
           expiresInSeconds: 300,
         });
 

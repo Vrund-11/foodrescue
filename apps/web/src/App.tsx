@@ -96,7 +96,7 @@ function AppRoutes() {
         <Route
           path="/listings/new"
           element={
-            <RequireAuth roles={['donor', 'org_admin']}>
+            <RequireAuth roles={['donor', 'org_admin', 'platform_admin']}>
               <CreateListingPage />
             </RequireAuth>
           }

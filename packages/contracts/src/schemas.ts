@@ -78,6 +78,7 @@ export type SwitchOrgInput = z.infer<typeof switchOrgSchema>;
 export const acceptInvitationSchema = z
   .object({
     membershipId: uuidSchema,
+    inviteToken: z.string().min(32).max(256),
     password: z.string().min(10).max(128).optional(),
     fullName: z.string().trim().min(2).max(120).optional(),
   })
@@ -550,3 +551,12 @@ export const sseFrameSchema = z.object({
   event: sseEventTypeSchema,
   data: z.record(z.unknown()),
 });
+
+export interface SseBroadcastEvent {
+  id: number;
+  eventType: string;
+  channelOrgId: string | null;
+  channelUserId: string | null;
+  platformBroadcast: boolean;
+  payloadJson: Record<string, unknown>;
+}

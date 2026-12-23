@@ -148,28 +148,63 @@ export function presignS3Url(params: {
   objectKey: string;
   expiresInSeconds?: number;
   now?: Date;
+  contentType?: string;
+  contentLength?: number;
+  responseContentDisposition?: string;
+  responseContentType?: string;
 }): string {
-  const { env, method, objectKey, expiresInSeconds = 300, now = new Date() } = params;
+  const {
+    env,
+    method,
+    objectKey,
+    expiresInSeconds = 300,
+    now = new Date(),
+    contentType,
+    contentLength,
+    responseContentDisposition,
+    responseContentType,
+  } = params;
   const { amzDate, dateStamp } = formatAmzDates(now);
   const { baseUrl, canonicalUri, hostHeader } = buildS3Target(env, objectKey);
   const credentialScope = `${dateStamp}/${env.S3_REGION}/s3/aws4_request`;
+
+  const signedHeadersMap: Record<string, string> = { host: hostHeader };
+  if (method === 'PUT') {
+    if (contentType) {
+      signedHeadersMap['content-type'] = contentType;
+    }
+    if (contentLength !== undefined) {
+      signedHeadersMap['content-length'] = String(contentLength);
+    }
+  }
+  const signedHeaderKeys = Object.keys(signedHeadersMap).sort();
+  const canonicalHeaders = signedHeaderKeys.map((k) => `${k}:${signedHeadersMap[k]}\n`).join('');
+  const signedHeadersStr = signedHeaderKeys.join(';');
 
   const queryParams = new URLSearchParams({
     'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
     'X-Amz-Credential': `${env.S3_ACCESS_KEY}/${credentialScope}`,
     'X-Amz-Date': amzDate,
     'X-Amz-Expires': String(expiresInSeconds),
-    'X-Amz-SignedHeaders': 'host',
+    'X-Amz-SignedHeaders': signedHeadersStr,
   });
+  if (method === 'GET') {
+    if (responseContentDisposition) {
+      queryParams.set('response-content-disposition', responseContentDisposition);
+    }
+    if (responseContentType) {
+      queryParams.set('response-content-type', responseContentType);
+    }
+  }
   queryParams.sort();
-  const canonicalQuery = queryParams.toString();
+  const canonicalQuery = queryParams.toString().replace(/\+/g, '%20');
 
   const canonicalRequest = [
     method,
     canonicalUri,
     canonicalQuery,
-    `host:${hostHeader}\n`,
-    'host',
+    canonicalHeaders,
+    signedHeadersStr,
     'UNSIGNED-PAYLOAD',
   ].join('\n');
 
@@ -188,7 +223,7 @@ export function presignS3Url(params: {
 
 function buildSignedHeaders(params: {
   env: AppEnv;
-  method: 'GET' | 'PUT' | 'HEAD';
+  method: 'GET' | 'PUT' | 'HEAD' | 'DELETE';
   objectKey: string;
   payloadHash: string;
   contentType?: string;
@@ -340,12 +375,13 @@ export async function s3GetObject(params: {
     payloadHash,
   });
 
+  const abortController = new AbortController();
   let res: Response;
   try {
     res = await fetch(url, {
       method: 'GET',
       headers,
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(5000)]),
     });
   } catch {
     throw new AppError(
@@ -372,6 +408,7 @@ export async function s3GetObject(params: {
 
   const lenRaw = res.headers.get('content-length');
   if (lenRaw && Number(lenRaw) > maxBytes) {
+    abortController.abort();
     throw new AppError(
       413,
       ERROR_CODES.PAYLOAD_TOO_LARGE,
@@ -379,14 +416,74 @@ export async function s3GetObject(params: {
     );
   }
 
-  const arrayBuf = await res.arrayBuffer();
-  const buf = Buffer.from(arrayBuf);
-  if (buf.length > maxBytes) {
+  if (!res.body) {
+    return Buffer.alloc(0);
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          abortController.abort();
+          await reader.cancel().catch(() => undefined);
+          throw new AppError(
+            413,
+            ERROR_CODES.PAYLOAD_TOO_LARGE,
+            `Uploaded file exceeds maximum size of ${maxBytes} bytes.`,
+          );
+        }
+        chunks.push(Buffer.from(value));
+      }
+    }
+  } catch (err) {
+    if (err instanceof AppError) throw err;
     throw new AppError(
-      413,
-      ERROR_CODES.PAYLOAD_TOO_LARGE,
-      `Uploaded file exceeds maximum size of ${maxBytes} bytes.`,
+      503,
+      ERROR_CODES.STORAGE_UNAVAILABLE,
+      'Object storage stream read failed.',
     );
   }
-  return buf;
+
+  return Buffer.concat(chunks);
+}
+
+export async function s3DeleteObject(params: {
+  env: AppEnv;
+  objectKey: string;
+}): Promise<void> {
+  const payloadHash = sha256HexStr('');
+  const { url, headers } = buildSignedHeaders({
+    env: params.env,
+    method: 'DELETE',
+    objectKey: params.objectKey,
+    payloadHash,
+  });
+
+  try {
+    const res = await fetch(url, {
+      method: 'DELETE',
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok && res.status !== 404) {
+      throw new AppError(
+        503,
+        ERROR_CODES.STORAGE_UNAVAILABLE,
+        `Object storage DELETE failed with status ${res.status}.`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    throw new AppError(
+      503,
+      ERROR_CODES.STORAGE_UNAVAILABLE,
+      'Object storage service is unavailable.',
+    );
+  }
 }

@@ -2,6 +2,7 @@ import type { AppEnv } from '@foodrescue/config';
 import type { FastifyInstance } from 'fastify';
 import type { Redis } from 'ioredis';
 import type { DbClient } from './db/client.js';
+import { registerAdminRoutes } from './modules/admin/routes.js';
 import { registerAvailabilityRoutes } from './modules/availability/routes.js';
 import { registerCapacityRoutes } from './modules/capacities/routes.js';
 import { registerDashboardRoutes } from './modules/dashboard/routes.js';
@@ -15,6 +16,7 @@ export async function registerDomainModules(
   app: FastifyInstance,
   deps: { db: DbClient; env: AppEnv; redis?: Redis | null },
 ): Promise<void> {
+  await registerAdminRoutes(app, deps);
   await registerZoneRoutes(app, deps);
   await registerCapacityRoutes(app, deps);
   await registerAvailabilityRoutes(app, deps);

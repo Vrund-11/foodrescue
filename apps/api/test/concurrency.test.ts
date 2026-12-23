@@ -463,6 +463,7 @@ describe('Concurrency & Race Condition Suite (PG16 FOR UPDATE & Partial Unique I
       url: '/api/v1/auth/invitations/accept',
       payload: {
         membershipId: invB.json().membershipId,
+        inviteToken: invB.json().inviteToken,
         password: 'VolunteerBeta!Password1',
       },
     });

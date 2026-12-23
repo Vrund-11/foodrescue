@@ -57,6 +57,7 @@ export default function CreateListingPage() {
   const [coarseAreaLabel, setCoarseAreaLabel] = useState('Indiranagar Central');
   const [exactAddress, setExactAddress] = useState('');
   const [pickupInstructions, setPickupInstructions] = useState('');
+  const [selectedPhotoFile, setSelectedPhotoFile] = useState<File | null>(null);
   const [photoPreviewName, setPhotoPreviewName] = useState<string | null>(null);
 
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -75,7 +76,8 @@ export default function CreateListingPage() {
   };
 
   const handlePhotoChange = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const file = e.target.files?.[0] ?? null;
+    setSelectedPhotoFile(file);
     setPhotoPreviewName(file ? `${file.name} (${Math.ceil(file.size / 1024)} KB)` : null);
   };
 
@@ -121,6 +123,17 @@ export default function CreateListingPage() {
       }
     }
 
+    if (selectedPhotoFile) {
+      if (selectedPhotoFile.size > 5 * 1024 * 1024) {
+        setValidationError('Food photo exceeds 5 MB limit.');
+        return;
+      }
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(selectedPhotoFile.type)) {
+        setValidationError('Food photo must be JPEG, PNG, or WebP.');
+        return;
+      }
+    }
+
     setSubmittingMode(publishNow ? 'publish' : 'draft');
     try {
       const created = await api.createListing(
@@ -148,6 +161,28 @@ export default function CreateListingPage() {
         },
         generateIdempotencyKey(),
       );
+
+      if (selectedPhotoFile) {
+        const mimeType = selectedPhotoFile.type as 'image/jpeg' | 'image/png' | 'image/webp';
+        const presigned = await api.presignListingPhoto(
+          created.id,
+          { mimeType, byteSize: selectedPhotoFile.size },
+          generateIdempotencyKey(),
+        );
+        const putRes = await fetch(presigned.uploadUrl, {
+          method: 'PUT',
+          headers: { 'Content-Type': mimeType },
+          body: selectedPhotoFile,
+        });
+        if (!putRes.ok) {
+          throw new Error(`Photo upload failed with HTTP ${putRes.status}`);
+        }
+        await api.confirmListingPhoto(
+          created.id,
+          { objectKey: presigned.objectKey, mimeType },
+          generateIdempotencyKey(),
+        );
+      }
 
       if (publishNow) {
         await api.publishListing(created.id, created.version, generateIdempotencyKey());

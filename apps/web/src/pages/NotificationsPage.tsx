@@ -10,7 +10,12 @@ import type { NotificationDto } from '../types/api.js';
 
 function resolveResourceHref(item: NotificationDto): string | null {
   if (!item.resourceId || !item.resourceType) return null;
-  if (item.resourceType === 'listing') return `/listings/${item.resourceId}`;
+  if (item.resourceType === 'food_listing' || item.resourceType === 'listing') {
+    return `/listings/${item.resourceId}`;
+  }
+  if (item.resourceType === 'reservation') {
+    return '/listings';
+  }
   if (item.resourceType === 'pickup_task' || item.resourceType === 'pickup') {
     return `/pickups/${item.resourceId}`;
   }

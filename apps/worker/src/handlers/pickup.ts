@@ -1,3 +1,4 @@
+import { OUTBOX_EVENT_TYPES } from '@foodrescue/contracts';
 import type { Logger } from 'pino';
 import { withTransaction, type PoolLike } from '../types.js';
 
@@ -71,12 +72,23 @@ export async function runPickupEscalationSweep(
          AND pt.pickup_window_end < $1
          AND fl.deleted_at IS NULL${taskFilterSql}
        ORDER BY pt.pickup_window_end ASC
-       LIMIT $2
-       FOR UPDATE OF pt SKIP LOCKED`,
+       LIMIT $2`,
       params,
     );
 
     for (const task of missedRows.rows) {
+      // Canonical lock order: food_listings -> pickup_tasks
+      const lockedListing = await client.query<{ id: string }>(
+        `SELECT id
+         FROM food_listings
+         WHERE id = $1 AND deleted_at IS NULL
+         FOR UPDATE SKIP LOCKED`,
+        [task.listing_id],
+      );
+      if ((lockedListing.rowCount ?? lockedListing.rows.length) === 0) {
+        continue;
+      }
+
       const updated = await client.query<{ id: string }>(
         `UPDATE pickup_tasks
          SET status = 'failed',
@@ -126,27 +138,11 @@ export async function runPickupEscalationSweep(
       );
 
       if ((impactInsert.rowCount ?? impactInsert.rows.length) > 0) {
-        await client.query(
-          `INSERT INTO outbox_events (
-             aggregate_type, aggregate_id, event_type, payload_json
-           ) VALUES ('pickup_task', $1, 'pickup.missed', $2::jsonb)`,
-          [
-            task.id,
-            JSON.stringify({
-              pickupTaskId: task.id,
-              listingId: task.listing_id,
-              organisationId: task.listing_organisation_id,
-              recipientOrganisationId: task.recipient_organisation_id,
-              volunteerId: task.volunteer_id,
-              publishSse: true,
-            }),
-          ],
-        );
-
-        await client.query(
+        const sseInsert = await client.query<{ id: number }>(
           `INSERT INTO sse_events (
              event_type, channel_org_id, payload_json
-           ) VALUES ('task.status_changed', $1, $2::jsonb)`,
+           ) VALUES ('task.status_changed', $1, $2::jsonb)
+           RETURNING id`,
           [
             task.recipient_organisation_id,
             JSON.stringify({
@@ -154,6 +150,26 @@ export async function runPickupEscalationSweep(
               listingId: task.listing_id,
               status: 'failed',
               reason: 'missed_pickup_window',
+            }),
+          ],
+        );
+
+        await client.query(
+          `INSERT INTO outbox_events (
+             aggregate_type, aggregate_id, event_type, payload_json
+           ) VALUES ('pickup_task', $1, $2, $3::jsonb)`,
+          [
+            task.id,
+            OUTBOX_EVENT_TYPES.PICKUP_MISSED,
+            JSON.stringify({
+              pickupTaskId: task.id,
+              listingId: task.listing_id,
+              organisationId: task.listing_organisation_id,
+              recipientOrganisationId: task.recipient_organisation_id,
+              volunteerId: task.volunteer_id,
+              sseEventId: sseInsert.rows[0]?.id ?? null,
+              sseEventType: 'task.status_changed',
+              publishSse: true,
             }),
           ],
         );
@@ -176,8 +192,7 @@ export async function runPickupEscalationSweep(
          AND pt.pickup_window_end >= $1
          AND fl.deleted_at IS NULL${taskFilterSql}
        ORDER BY pt.accept_deadline_at ASC
-       LIMIT $2
-       FOR UPDATE OF pt SKIP LOCKED`,
+       LIMIT $2`,
       params,
     );
 
@@ -199,27 +214,11 @@ export async function runPickupEscalationSweep(
       );
 
       if ((impactInsert.rowCount ?? impactInsert.rows.length) > 0) {
-        await client.query(
-          `INSERT INTO outbox_events (
-             aggregate_type, aggregate_id, event_type, payload_json
-           ) VALUES ('pickup_task', $1, 'pickup.escalated', $2::jsonb)`,
-          [
-            task.id,
-            JSON.stringify({
-              pickupTaskId: task.id,
-              listingId: task.listing_id,
-              organisationId: task.listing_organisation_id,
-              recipientOrganisationId: task.recipient_organisation_id,
-              volunteerId: task.volunteer_id,
-              publishSse: true,
-            }),
-          ],
-        );
-
-        await client.query(
+        const sseInsert = await client.query<{ id: number }>(
           `INSERT INTO sse_events (
              event_type, channel_org_id, payload_json
-           ) VALUES ('task.status_changed', $1, $2::jsonb)`,
+           ) VALUES ('task.status_changed', $1, $2::jsonb)
+           RETURNING id`,
           [
             task.recipient_organisation_id,
             JSON.stringify({
@@ -227,6 +226,26 @@ export async function runPickupEscalationSweep(
               listingId: task.listing_id,
               status: 'assigned',
               escalated: true,
+            }),
+          ],
+        );
+
+        await client.query(
+          `INSERT INTO outbox_events (
+             aggregate_type, aggregate_id, event_type, payload_json
+           ) VALUES ('pickup_task', $1, $2, $3::jsonb)`,
+          [
+            task.id,
+            OUTBOX_EVENT_TYPES.PICKUP_ESCALATED,
+            JSON.stringify({
+              pickupTaskId: task.id,
+              listingId: task.listing_id,
+              organisationId: task.listing_organisation_id,
+              recipientOrganisationId: task.recipient_organisation_id,
+              volunteerId: task.volunteer_id,
+              sseEventId: sseInsert.rows[0]?.id ?? null,
+              sseEventType: 'task.status_changed',
+              publishSse: true,
             }),
           ],
         );

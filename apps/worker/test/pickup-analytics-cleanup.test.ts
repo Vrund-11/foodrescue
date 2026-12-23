@@ -70,11 +70,13 @@ describe('pickup escalation, analytics aggregation, and cleanup handlers', () =>
   });
 
   it('aggregates daily rescued quantities by unit and donor-reported meals without auto-conversion', async () => {
+    const queries: Array<{ sql: string; values: readonly unknown[] | undefined }> = [];
     const pool: PoolLike = {
       async connect() {
         throw new Error('unused');
       },
-      async query(sql: string) {
+      async query(sql: string, values?: readonly unknown[]) {
+        queries.push({ sql, values });
         if (sql.includes('GROUP BY fl.unit')) {
           return {
             rows: [
@@ -99,7 +101,11 @@ describe('pickup escalation, analytics aggregation, and cleanup handlers', () =>
       async end() {},
     };
 
-    const summary = await aggregateDailyImpact(pool, { date: '2026-12-22' });
+    const summary = await aggregateDailyImpact(pool, {
+      date: '2026-12-22',
+      organisationId: 'org-ngo-1',
+    });
+    expect(queries[0]?.sql).toContain('r.recipient_organisation_id = $3');
     expect(summary).toEqual({
       date: '2026-12-22',
       deliveredListings: 5,
