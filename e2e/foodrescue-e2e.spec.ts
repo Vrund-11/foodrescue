@@ -36,7 +36,7 @@ async function createRolePage(
 test.describe('FoodRescue Live Full-Stack E2E Workflow', () => {
   test.skip(!RUN_FULL_E2E, 'Requires live API, Worker, Postgres, Redis, and MinIO (E2E_FULL=1)');
 
-  test('donor post & publish -> NGO reserve (409 on 2nd) & assign -> volunteer 375px proof & deliver -> donor close & impact', async ({
+  test('donor post & publish -> dual-org reserve (409 on 2nd) & assign -> volunteer 375px proof & deliver -> donor close & impact', async ({
     browser,
   }) => {
     const uniqueTitle = `E2E Veg Pulao Trays ${Date.now()}`;
@@ -70,19 +70,35 @@ test.describe('FoodRescue Live Full-Stack E2E Workflow', () => {
       await donor.ctx.close();
     }
 
-    // 2. NGO Coordinator opens listing (sees redacted address), reserves, sees exact address, assigns Volunteer
+    // 2. Dual-org contention: NGO & Community Kitchen both load published listing (redacted);
+    //    NGO reserves first, Kitchen receives 409 conflict when trying to reserve second; NGO assigns volunteer.
     const ngo = await createRolePage(browser);
+    const kitchen = await createRolePage(browser);
     try {
-      await signInAs(ngo.page, 'coordinator@hopekitchen.example');
-      await ngo.page.goto(listingPath);
-      await expect(ngo.page.getByRole('heading', { name: uniqueTitle })).toBeVisible();
-      await expect(ngo.page.getByText(/remained? redacted|redacted until/i)).toBeVisible();
+      await Promise.all([
+        signInAs(ngo.page, 'coordinator@hopekitchen.example'),
+        signInAs(kitchen.page, 'kitchen@southpantry.example'),
+      ]);
 
+      await Promise.all([ngo.page.goto(listingPath), kitchen.page.goto(listingPath)]);
+      await expect(ngo.page.getByRole('heading', { name: uniqueTitle })).toBeVisible();
+      await expect(ngo.page.getByText(/redacted until/i)).toBeVisible();
+      await expect(kitchen.page.getByRole('button', { name: 'Reserve Listing' })).toBeVisible();
+
+      // Winner: HopeKitchen NGO reserves first
       await ngo.page.getByLabel(/does not assure food safety/i).check();
       await ngo.page.getByRole('button', { name: 'Reserve Listing' }).click();
       await expect(ngo.page.getByText(/Status: Reserved/i)).toBeVisible();
       await expect(ngo.page.getByText('100 Feet Road, Gate 2 Dock, Indiranagar').first()).toBeVisible();
 
+      // Contender: South Pantry clicks Reserve on stale published view -> 409 error alert, zero 5xx
+      await kitchen.page.getByLabel(/does not assure food safety/i).check();
+      await kitchen.page.getByRole('button', { name: 'Reserve Listing' }).click();
+      await expect(kitchen.page.getByRole('alert').first()).toBeVisible();
+      expect(kitchen.pageErrors).toEqual([]);
+      expect(kitchen.serverErrors).toEqual([]);
+
+      // NGO assigns seeded volunteer
       await ngo.page.getByRole('button', { name: 'Assign Volunteer' }).click();
       await ngo.page.selectOption('#vol-select', '22222222-2222-4222-8222-222222222203');
       await ngo.page.getByRole('button', { name: 'Assign Task' }).click();
@@ -90,23 +106,11 @@ test.describe('FoodRescue Live Full-Stack E2E Workflow', () => {
       expect(ngo.pageErrors).toEqual([]);
       expect(ngo.serverErrors).toEqual([]);
     } finally {
+      await kitchen.ctx.close();
       await ngo.ctx.close();
     }
 
-    // 3. Competing Community Kitchen verifies reservation contention protection (listing already reserved)
-    const kitchen = await createRolePage(browser);
-    try {
-      await signInAs(kitchen.page, 'kitchen@southpantry.example');
-      await kitchen.page.goto(listingPath);
-      await expect(kitchen.page.getByText(/Status: Pickup Assigned/i)).toBeVisible();
-      await expect(kitchen.page.getByRole('button', { name: 'Reserve Listing' })).toHaveCount(0);
-      expect(kitchen.pageErrors).toEqual([]);
-      expect(kitchen.serverErrors).toEqual([]);
-    } finally {
-      await kitchen.ctx.close();
-    }
-
-    // 4. Volunteer executes mobile (375x812) stepper + real MinIO PNG upload + confirm + deliver
+    // 3. Volunteer executes mobile (375x812) stepper + real MinIO PNG upload + confirm + deliver
     const volunteer = await createRolePage(browser, { width: 375, height: 812 });
     try {
       await signInAs(volunteer.page, 'volunteer@hopekitchen.example');
@@ -135,7 +139,7 @@ test.describe('FoodRescue Live Full-Stack E2E Workflow', () => {
       await volunteer.ctx.close();
     }
 
-    // 5. Donor closes delivered listing and checks Impact telemetry
+    // 4. Donor closes delivered listing and checks Impact telemetry
     const donorClose = await createRolePage(browser);
     try {
       await signInAs(donorClose.page, 'donor@harvestbistro.example');
