@@ -6,7 +6,7 @@ export const LISTING_TRANSITIONS: Record<ListingStatus, readonly ListingStatus[]
   reserved: ['pickup_assigned', 'reservation_cancelled', 'expired'],
   pickup_assigned: ['reservation_cancelled', 'collected', 'pickup_failed'],
   collected: ['delivered', 'delivery_failed'],
-  delivered: ['closed'],
+  delivered: ['closed', 'delivery_failed'],
   closed: [],
   expired: [],
   reservation_cancelled: ['published', 'expired'],

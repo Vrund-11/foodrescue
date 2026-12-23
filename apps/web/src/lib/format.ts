@@ -75,6 +75,14 @@ export const CATEGORY_OPTIONS = [
   { value: 'beverages', label: 'Packaged Beverages' },
 ] as const;
 
+export const ALLOWED_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp'] as const;
+export const ALLOWED_PROOF_MIMES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+] as const;
+
 export function formatAllergen(allergen: Allergen): string {
   return ALLERGEN_LABELS[allergen] ?? allergen;
 }

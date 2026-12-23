@@ -167,6 +167,7 @@ export interface OrgMemberDto {
   fullName: string;
   role: MembershipRole;
   status: MembershipStatus;
+  inviteToken?: string;
 }
 
 export interface NotificationDto {
@@ -247,6 +248,19 @@ export interface CategoryConfigItem {
   isActive: boolean;
 }
 
+export interface DlqJobRow {
+  id: string;
+  queueName: string;
+  jobId: string | null;
+  jobName: string;
+  payloadJson: Record<string, unknown>;
+  errorMessage: string;
+  errorStack: string | null;
+  attemptsMade: number;
+  failedAt: string;
+  replayedAt: string | null;
+}
+
 export interface ListingFilters {
   status?: ListingStatus | '';
   near_lat?: number;
@@ -257,6 +271,7 @@ export interface ListingFilters {
   exclude_allergens?: Allergen[];
   expires_before?: string;
   mine?: boolean;
+  claimedByMe?: boolean;
   cursor?: string;
   limit?: number;
 }

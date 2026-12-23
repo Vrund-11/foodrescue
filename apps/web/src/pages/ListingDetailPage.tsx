@@ -1,3 +1,9 @@
+import {
+  ALLERGEN_ENUM,
+  STORAGE_CONDITION_ENUM,
+  type Allergen,
+  type StorageCondition,
+} from '@foodrescue/contracts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -5,17 +11,19 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Edit3,
   Lock,
   MapPin,
   Phone,
   RefreshCw,
   ShieldAlert,
   Sparkles,
+  Trash2,
   Truck,
   XCircle,
 } from 'lucide-react';
-import { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { AllergenChips } from '../components/AllergenChips.js';
 import { ApiErrorBanner } from '../components/ApiErrorBanner.js';
 import { ExpiryBadge } from '../components/ExpiryBadge.js';
@@ -27,15 +35,18 @@ import { useAuth } from '../lib/auth.js';
 import { computeExpiryStatus } from '../lib/expiry.js';
 import {
   buildOsmDirectionsUrl,
+  formatAllergen,
   formatCategory,
   formatDateTimeShort,
   formatListingStatus,
   formatStorageCondition,
+  toLocalDateTimeInput,
 } from '../lib/format.js';
 import type { MatchRecommendationDto } from '../types/api.js';
 
 export default function ListingDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const { session } = useAuth();
   const queryClient = useQueryClient();
 
@@ -54,6 +65,25 @@ export default function ListingDetailPage() {
   const [failModalOpen, setFailModalOpen] = useState(false);
   const [failReason, setFailReason] = useState('');
 
+  const [withdrawModalOpen, setWithdrawModalOpen] = useState(false);
+  const [withdrawReason, setWithdrawReason] = useState('');
+
+  const [disputeModalOpen, setDisputeModalOpen] = useState(false);
+  const [disputeReason, setDisputeReason] = useState('');
+
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editQuantity, setEditQuantity] = useState('');
+  const [editEstimatedMeals, setEditEstimatedMeals] = useState('');
+  const [editStorage, setEditStorage] = useState<StorageCondition>('hot_held');
+  const [editExpiresAt, setEditExpiresAt] = useState('');
+  const [editPickupStartAt, setEditPickupStartAt] = useState('');
+  const [editPickupEndAt, setEditPickupEndAt] = useState('');
+  const [editAllergens, setEditAllergens] = useState<Allergen[]>([]);
+  const [editNoneConfirmed, setEditNoneConfirmed] = useState(false);
+  const [editAddress, setEditAddress] = useState('');
+  const [editInstructions, setEditInstructions] = useState('');
+
   const listingQuery = useQuery({
     queryKey: ['listing', id],
     queryFn: () => api.getListing(id!),
@@ -61,6 +91,26 @@ export default function ListingDetailPage() {
   });
 
   const listing = listingQuery.data;
+
+  const photoDownloadQuery = useQuery({
+    queryKey: ['listing', id, 'photo-url', listing?.photoObjectKey],
+    queryFn: () => api.getListingPhotoDownloadUrl(id!),
+    enabled: Boolean(id && session && listing?.photoObjectKey),
+  });
+
+  const linkedTasksQuery = useQuery({
+    queryKey: ['pickup-tasks', 'by-listing', id, session?.activeOrganisationId],
+    queryFn: () => api.listVolunteerPickupTasks({ listingId: id! }),
+    enabled: Boolean(
+      id &&
+        session &&
+        listing &&
+        ['pickup_assigned', 'collected', 'delivered', 'closed', 'pickup_failed', 'delivery_failed'].includes(
+          listing.status,
+        ),
+    ),
+  });
+
   const isOwnerOrg = Boolean(
     listing && session?.activeOrganisationId === listing.organisationId,
   );
@@ -72,11 +122,26 @@ export default function ListingDetailPage() {
     session &&
       listing &&
       (session.activeRole === 'platform_admin' ||
-        (isOwnerOrg && listing.status === 'published') ||
+        listing.status === 'published' ||
         (isRecipientRole &&
           !isOwnerOrg &&
           (listing.status === 'reserved' || listing.status === 'pickup_failed'))),
   );
+
+  useEffect(() => {
+    if (!listing) return;
+    setEditTitle(listing.title);
+    setEditQuantity(String(listing.quantity));
+    setEditEstimatedMeals(listing.estimatedMeals ? String(listing.estimatedMeals) : '');
+    setEditStorage(listing.storageCondition);
+    setEditExpiresAt(toLocalDateTimeInput(new Date(listing.expiresAt)));
+    setEditPickupStartAt(toLocalDateTimeInput(new Date(listing.pickupStartAt)));
+    setEditPickupEndAt(toLocalDateTimeInput(new Date(listing.pickupEndAt)));
+    setEditAllergens(listing.allergens);
+    setEditNoneConfirmed(listing.allergensNoneConfirmed);
+    setEditAddress('exactAddress' in listing ? listing.exactAddress : '');
+    setEditInstructions('pickupInstructions' in listing && listing.pickupInstructions ? listing.pickupInstructions : '');
+  }, [listing]);
 
   const matchesQuery = useQuery({
     queryKey: ['listing', id, 'matches'],
@@ -164,6 +229,60 @@ export default function ListingDetailPage() {
     },
   });
 
+  const editMutation = useMutation({
+    mutationFn: () =>
+      api.updateListing(id!, {
+        expectedVersion: listing!.version,
+        title: editTitle.trim(),
+        quantity: Number(editQuantity),
+        estimatedMeals: editEstimatedMeals.trim() === '' ? null : Number(editEstimatedMeals),
+        storageCondition: editStorage,
+        expiresAt: new Date(editExpiresAt).toISOString(),
+        pickupStartAt: new Date(editPickupStartAt).toISOString(),
+        pickupEndAt: new Date(editPickupEndAt).toISOString(),
+        allergens: editAllergens,
+        allergensNoneConfirmed: editNoneConfirmed,
+        ...(listing?.status === 'published' ? { declarationAccepted: true } : {}),
+        ...(editAddress.trim() ? { exactAddress: editAddress.trim() } : {}),
+        pickupInstructions: editInstructions.trim() || null,
+      }),
+    onSuccess: () => {
+      setEditModalOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ['listing', id] });
+      void queryClient.invalidateQueries({ queryKey: ['listings'] });
+    },
+  });
+
+  const deleteDraftMutation = useMutation({
+    mutationFn: () => api.deleteListing(id!),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['listings'] });
+      navigate('/listings', { replace: true });
+    },
+  });
+
+  const withdrawMutation = useMutation({
+    mutationFn: () =>
+      api.withdrawListing(id!, withdrawReason.trim() || undefined, generateIdempotencyKey()),
+    onSuccess: () => {
+      setWithdrawModalOpen(false);
+      setWithdrawReason('');
+      void queryClient.invalidateQueries({ queryKey: ['listing', id] });
+      void queryClient.invalidateQueries({ queryKey: ['listings'] });
+    },
+  });
+
+  const disputeMutation = useMutation({
+    mutationFn: () =>
+      api.disputeListing(id!, disputeReason.trim(), generateIdempotencyKey()),
+    onSuccess: () => {
+      setDisputeModalOpen(false);
+      setDisputeReason('');
+      void queryClient.invalidateQueries({ queryKey: ['listing', id] });
+      void queryClient.invalidateQueries({ queryKey: ['listings'] });
+    },
+  });
+
   if (listingQuery.isLoading) {
     return <div className="h-96 animate-pulse rounded-xl border border-slate-200 bg-white" />;
   }
@@ -185,14 +304,31 @@ export default function ListingDetailPage() {
   const expiry = computeExpiryStatus(listing.expiresAt);
   const hasExact = 'exactAddress' in listing && Boolean(listing.exactAddress);
   const matches = matchesQuery.data?.data ?? [];
-  const volunteers = (membersQuery.data?.data ?? []).filter((m) => m.role === 'volunteer');
+  const matchDiagnostic = matchesQuery.data?.diagnosticReason ?? null;
+  const linkedTasks = linkedTasksQuery.data?.data ?? [];
+  const activePickupTask =
+    linkedTasks.find((t) => ['assigned', 'accepted', 'arrived', 'collected'].includes(t.status)) ??
+    linkedTasks[0] ??
+    null;
+  const canReassignOrCancelTask =
+    listing.status === 'pickup_assigned' &&
+    (!activePickupTask ||
+      activePickupTask.status === 'assigned' ||
+      activePickupTask.status === 'accepted');
+  const volunteers = (membersQuery.data?.data ?? []).filter(
+    (m) => m.role === 'volunteer' && m.status === 'active',
+  );
   const activeError =
     reserveMutation.error ??
     assignMutation.error ??
     cancelMutation.error ??
     closeMutation.error ??
     failMutation.error ??
-    publishMutation.error;
+    publishMutation.error ??
+    editMutation.error ??
+    deleteDraftMutation.error ??
+    withdrawMutation.error ??
+    disputeMutation.error;
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -250,6 +386,14 @@ export default function ListingDetailPage() {
             estimatedMeals={listing.estimatedMeals}
             layout="stacked"
           />
+
+          {photoDownloadQuery.data?.downloadUrl ? (
+            <img
+              src={photoDownloadQuery.data.downloadUrl}
+              alt={`${listing.title} food photo`}
+              className="h-56 w-full rounded-xl border border-slate-200 object-cover"
+            />
+          ) : null}
 
           <div>
             <p className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-slate-600">
@@ -410,7 +554,11 @@ export default function ListingDetailPage() {
               </div>
             ) : null}
 
-            {isRecipientRole && !isOwnerOrg && (listing.status === 'reserved' || listing.status === 'pickup_failed') ? (
+            {isRecipientRole &&
+            !isOwnerOrg &&
+            (listing.status === 'reserved' ||
+              listing.status === 'pickup_failed' ||
+              canReassignOrCancelTask) ? (
               <div className="space-y-2.5">
                 <button
                   type="button"
@@ -418,7 +566,11 @@ export default function ListingDetailPage() {
                   className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2.5 text-sm font-bold text-white hover:opacity-95"
                 >
                   <Truck className="h-4 w-4" aria-hidden="true" />
-                  <span>Assign Volunteer</span>
+                  <span>
+                    {listing.status === 'pickup_assigned'
+                      ? 'Reassign Volunteer'
+                      : 'Assign Volunteer'}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -431,15 +583,58 @@ export default function ListingDetailPage() {
               </div>
             ) : null}
 
-            {isOwnerOrg && listing.status === 'draft' ? (
-              <button
-                type="button"
-                disabled={publishMutation.isPending}
-                onClick={() => publishMutation.mutate()}
-                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-lg bg-[#EA580C] px-4 py-2.5 text-sm font-bold text-black hover:opacity-90"
+            {activePickupTask ? (
+              <Link
+                to={`/pickups/${activePickupTask.id}`}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-[#2563EB] bg-[#EFF6FF] px-4 py-2 text-xs font-bold text-[#1E40AF] hover:bg-blue-100"
               >
-                <span>{publishMutation.isPending ? 'Publishing...' : 'Publish Draft'}</span>
-              </button>
+                <Truck className="h-4 w-4" aria-hidden="true" />
+                <span>View Pickup Progress ({activePickupTask.status})</span>
+              </Link>
+            ) : null}
+
+            {isOwnerOrg && (listing.status === 'draft' || listing.status === 'published') ? (
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setEditModalOpen(true)}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-800 hover:bg-slate-50"
+                >
+                  <Edit3 className="h-4 w-4" aria-hidden="true" />
+                  <span>Edit Listing</span>
+                </button>
+
+                {listing.status === 'draft' ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={publishMutation.isPending}
+                      onClick={() => publishMutation.mutate()}
+                      className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-lg bg-[#EA580C] px-4 py-2.5 text-sm font-bold text-black hover:opacity-90"
+                    >
+                      <span>{publishMutation.isPending ? 'Publishing...' : 'Publish Draft'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deleteDraftMutation.isPending}
+                      onClick={() => deleteDraftMutation.mutate()}
+                      className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-red-300 bg-white px-4 py-2 text-xs font-bold text-red-700 hover:bg-red-50"
+                    >
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      <span>{deleteDraftMutation.isPending ? 'Deleting...' : 'Delete Draft'}</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setWithdrawModalOpen(true)}
+                    className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-red-300 bg-white px-4 py-2 text-xs font-bold text-red-700 hover:bg-red-50"
+                  >
+                    <XCircle className="h-4 w-4" aria-hidden="true" />
+                    <span>Withdraw Published Listing</span>
+                  </button>
+                )}
+              </div>
             ) : null}
 
             {isOwnerOrg && listing.status === 'delivered' ? (
@@ -451,6 +646,17 @@ export default function ListingDetailPage() {
               >
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                 <span>{closeMutation.isPending ? 'Confirming...' : 'Confirm Closure'}</span>
+              </button>
+            ) : null}
+
+            {isOwnerOrg && (listing.status === 'collected' || listing.status === 'delivered') ? (
+              <button
+                type="button"
+                onClick={() => setDisputeModalOpen(true)}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-red-300 bg-white px-4 py-2 text-xs font-bold text-red-700 hover:bg-red-50"
+              >
+                <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                <span>Dispute Handoff / Delivery</span>
               </button>
             ) : null}
 
@@ -491,7 +697,8 @@ export default function ListingDetailPage() {
 
             {matches.length === 0 ? (
               <p className="mt-4 rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
-                No computed advisory matches yet. Click Refresh to queue matching analysis.
+                {matchDiagnostic ??
+                  'No computed advisory matches yet. Click Refresh to queue matching analysis.'}
               </p>
             ) : (
               <ul className="mt-4 space-y-3">
@@ -509,7 +716,10 @@ export default function ListingDetailPage() {
                             #{match.rank} {match.targetType}
                           </span>
                           <p className="text-sm font-semibold text-slate-900">
-                            {match.targetLabel ?? match.targetId.slice(0, 8)}
+                            {match.targetLabel ??
+                              (match.targetType === 'organisation'
+                                ? 'Partner Organisation'
+                                : 'Volunteer')}
                           </p>
                         </div>
                         <span className="rounded-full bg-[#EFF6FF] px-2.5 py-1 font-mono-num text-xs font-bold text-[#1E40AF]">
@@ -541,7 +751,9 @@ export default function ListingDetailPage() {
                         {isRecipientRole &&
                         !isOwnerOrg &&
                         match.targetType === 'volunteer' &&
-                        (listing.status === 'reserved' || listing.status === 'pickup_failed') ? (
+                        (listing.status === 'reserved' ||
+                          listing.status === 'pickup_failed' ||
+                          canReassignOrCancelTask) ? (
                           <button
                             type="button"
                             onClick={() => {
@@ -589,17 +801,17 @@ export default function ListingDetailPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="assign-modal-title">
           <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
             <h2 id="assign-modal-title" className="text-lg font-bold text-slate-950">
-              Assign Volunteer
+              {listing.status === 'pickup_assigned' ? 'Reassign Volunteer' : 'Assign Volunteer'}
             </h2>
             <p className="mt-1 text-xs text-slate-600">
-              Select a volunteer from your organisation or paste a volunteer UUID.
+              Select an active volunteer from your organisation to dispatch this pickup.
             </p>
 
             <div className="mt-4 space-y-3">
               {volunteers.length > 0 ? (
                 <div>
                   <label htmlFor="vol-select" className="block text-xs font-semibold text-slate-700">
-                    Organisation volunteers
+                    Active organisation volunteers
                   </label>
                   <select
                     id="vol-select"
@@ -615,21 +827,17 @@ export default function ListingDetailPage() {
                     ))}
                   </select>
                 </div>
-              ) : null}
-
-              <div>
-                <label htmlFor="vol-id" className="block text-xs font-semibold text-slate-700">
-                  Volunteer User ID
-                </label>
-                <input
-                  id="vol-id"
-                  type="text"
-                  value={volunteerIdInput}
-                  onChange={(e) => setVolunteerIdInput(e.target.value)}
-                  placeholder="22222222-2222-4222-8222-222222222203"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
-                />
-              </div>
+              ) : (
+                <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+                  <p className="font-semibold">No active volunteers in your organisation yet.</p>
+                  <Link
+                    to="/org/members"
+                    className="mt-1 inline-block font-bold text-[#2563EB] hover:underline"
+                  >
+                    Invite or activate a volunteer in Org &amp; Members →
+                  </Link>
+                </div>
+              )}
 
               <div>
                 <label htmlFor="accept-min" className="block text-xs font-semibold text-slate-700">
@@ -661,7 +869,260 @@ export default function ListingDetailPage() {
                 onClick={() => assignMutation.mutate()}
                 className="min-h-[42px] rounded-lg bg-[#EA580C] px-4 py-2 text-xs font-bold text-black disabled:opacity-50"
               >
-                {assignMutation.isPending ? 'Assigning...' : 'Assign Task'}
+                {assignMutation.isPending ? 'Assigning...' : 'Confirm Assignment'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Edit Listing Modal */}
+      {editModalOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="edit-listing-title">
+          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-6 shadow-xl">
+            <h2 id="edit-listing-title" className="text-lg font-bold text-slate-950">
+              Edit Listing (v{listing.version})
+            </h2>
+            <form
+              onSubmit={(e: FormEvent) => {
+                e.preventDefault();
+                editMutation.mutate();
+              }}
+              className="mt-4 space-y-3"
+            >
+              <div>
+                <label htmlFor="edit-title" className="block text-xs font-semibold text-slate-700">Title</label>
+                <input
+                  id="edit-title"
+                  type="text"
+                  required
+                  minLength={3}
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="edit-qty" className="block text-xs font-semibold text-slate-700">Quantity ({listing.unit})</label>
+                  <input
+                    id="edit-qty"
+                    type="number"
+                    step="0.1"
+                    min="0.1"
+                    required
+                    value={editQuantity}
+                    onChange={(e) => setEditQuantity(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-meals" className="block text-xs font-semibold text-slate-700">Est. meals (optional)</label>
+                  <input
+                    id="edit-meals"
+                    type="number"
+                    min="1"
+                    value={editEstimatedMeals}
+                    onChange={(e) => setEditEstimatedMeals(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="edit-storage" className="block text-xs font-semibold text-slate-700">Storage condition</label>
+                <select
+                  id="edit-storage"
+                  value={editStorage}
+                  onChange={(e) => setEditStorage(e.target.value as StorageCondition)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  {STORAGE_CONDITION_ENUM.map((sc) => (
+                    <option key={sc} value={sc}>{formatStorageCondition(sc)}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label htmlFor="edit-pstart" className="block text-xs font-semibold text-slate-700">Pickup start</label>
+                  <input
+                    id="edit-pstart"
+                    type="datetime-local"
+                    value={editPickupStartAt}
+                    onChange={(e) => setEditPickupStartAt(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-pend" className="block text-xs font-semibold text-slate-700">Pickup end</label>
+                  <input
+                    id="edit-pend"
+                    type="datetime-local"
+                    value={editPickupEndAt}
+                    onChange={(e) => setEditPickupEndAt(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-exp" className="block text-xs font-semibold text-slate-700">Expires at</label>
+                  <input
+                    id="edit-exp"
+                    type="datetime-local"
+                    value={editExpiresAt}
+                    onChange={(e) => setEditExpiresAt(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold text-slate-700">Allergens</p>
+                <div className="mt-1 flex flex-wrap gap-1.5">
+                  {ALLERGEN_ENUM.map((code) => (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() => {
+                        setEditNoneConfirmed(false);
+                        setEditAllergens((prev) =>
+                          prev.includes(code) ? prev.filter((x) => x !== code) : [...prev, code],
+                        );
+                      }}
+                      className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${
+                        editAllergens.includes(code)
+                          ? 'border-amber-400 bg-amber-50 text-amber-900'
+                          : 'border-slate-200 bg-white text-slate-600'
+                      }`}
+                    >
+                      {formatAllergen(code)}
+                    </button>
+                  ))}
+                </div>
+                <label className="mt-2 inline-flex items-center gap-2 text-xs font-semibold text-emerald-900">
+                  <input
+                    type="checkbox"
+                    checked={editNoneConfirmed}
+                    onChange={(e) => {
+                      setEditNoneConfirmed(e.target.checked);
+                      if (e.target.checked) setEditAllergens([]);
+                    }}
+                  />
+                  <span>No known allergens confirmed</span>
+                </label>
+              </div>
+
+              <div>
+                <label htmlFor="edit-addr" className="block text-xs font-semibold text-slate-700">Exact address</label>
+                <input
+                  id="edit-addr"
+                  type="text"
+                  value={editAddress}
+                  onChange={(e) => setEditAddress(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="edit-instr" className="block text-xs font-semibold text-slate-700">Pickup instructions</label>
+                <input
+                  id="edit-instr"
+                  type="text"
+                  value={editInstructions}
+                  onChange={(e) => setEditInstructions(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div className="mt-4 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditModalOpen(false)}
+                  className="min-h-[42px] rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={editMutation.isPending}
+                  className="min-h-[42px] rounded-lg bg-[#2563EB] px-4 py-2 text-xs font-bold text-white"
+                >
+                  {editMutation.isPending ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Withdraw Published Listing Modal */}
+      {withdrawModalOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="withdraw-modal-title">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+            <h2 id="withdraw-modal-title" className="text-lg font-bold text-slate-950">
+              Withdraw Published Listing
+            </h2>
+            <p className="mt-1 text-xs text-slate-600">
+              Removes this listing from recipient discovery immediately.
+            </p>
+            <textarea
+              rows={3}
+              value={withdrawReason}
+              onChange={(e) => setWithdrawReason(e.target.value)}
+              placeholder="Optional reason (e.g., food spoiled or distributed locally)"
+              className="mt-3 w-full rounded-lg border border-slate-300 p-3 text-sm"
+            />
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setWithdrawModalOpen(false)}
+                className="min-h-[42px] rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Keep Published
+              </button>
+              <button
+                type="button"
+                disabled={withdrawMutation.isPending}
+                onClick={() => withdrawMutation.mutate()}
+                className="min-h-[42px] rounded-lg bg-[#DC2626] px-4 py-2 text-xs font-bold text-white"
+              >
+                Confirm Withdraw
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Dispute Delivery Modal */}
+      {disputeModalOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="dispute-modal-title">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+            <h2 id="dispute-modal-title" className="text-lg font-bold text-slate-950">
+              Dispute Handoff / Delivery
+            </h2>
+            <textarea
+              rows={3}
+              value={disputeReason}
+              onChange={(e) => setDisputeReason(e.target.value)}
+              placeholder="Describe discrepancy or issue (required)"
+              className="mt-3 w-full rounded-lg border border-slate-300 p-3 text-sm"
+            />
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDisputeModalOpen(false)}
+                className="min-h-[42px] rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={disputeReason.trim().length < 3 || disputeMutation.isPending}
+                onClick={() => disputeMutation.mutate()}
+                className="min-h-[42px] rounded-lg bg-[#DC2626] px-4 py-2 text-xs font-bold text-white disabled:opacity-50"
+              >
+                Submit Dispute
               </button>
             </div>
           </div>

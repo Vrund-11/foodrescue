@@ -13,7 +13,7 @@ import {
   userStatusSchema,
   uuidSchema,
 } from '@foodrescue/contracts';
-import { and, desc, eq, gte, inArray, isNull, lte, or, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, exists, gte, inArray, isNull, lte, or, sql, type SQL } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Redis } from 'ioredis';
@@ -23,7 +23,9 @@ import {
   foodListings,
   impactEvents,
   organisations,
+  outboxEvents,
   refreshSessions,
+  reservations,
   users,
 } from '../../db/schema/index.js';
 import { AppError } from '../../errors.js';
@@ -85,13 +87,26 @@ const exportQuerySchema = z.object({
   format: z.enum(['csv', 'json']).default('csv'),
 });
 
+const dlqRowSchema = z.object({
+  id: uuidSchema,
+  queueName: z.string(),
+  jobId: z.string().nullable(),
+  jobName: z.string(),
+  payloadJson: z.record(z.unknown()),
+  errorMessage: z.string(),
+  errorStack: z.string().nullable(),
+  attemptsMade: z.number().int(),
+  failedAt: isoDateTimeSchema,
+  replayedAt: isoDateTimeSchema.nullable(),
+});
+
 const DEFAULT_CATEGORIES: Array<z.infer<typeof categoryConfigItemSchema>> = [
   { slug: 'cooked_meals', label: 'Cooked Meals', minPickupBufferMinutes: 30, isActive: true },
   { slug: 'bakery', label: 'Bakery & Bread', minPickupBufferMinutes: 30, isActive: true },
   { slug: 'produce', label: 'Fresh Produce', minPickupBufferMinutes: 30, isActive: true },
+  { slug: 'dairy_chilled', label: 'Dairy & Chilled', minPickupBufferMinutes: 30, isActive: true },
   { slug: 'dry_goods', label: 'Dry & Packaged Goods', minPickupBufferMinutes: 30, isActive: true },
-  { slug: 'dairy_chilled', label: 'Chilled & Dairy', minPickupBufferMinutes: 30, isActive: true },
-  { slug: 'packaged_food', label: 'Packaged Food', minPickupBufferMinutes: 30, isActive: true },
+  { slug: 'beverages', label: 'Packaged Beverages', minPickupBufferMinutes: 30, isActive: true },
 ];
 
 interface AuditCursor {
@@ -328,10 +343,33 @@ export async function registerAdminRoutes(
     },
   );
 
+  async function persistCategories(nextCategories: Array<z.infer<typeof categoryConfigItemSchema>>) {
+    categoryCache = nextCategories.map((c) => ({ ...c }));
+    const [platformOrg] = await db
+      .select({ id: organisations.id, operatingHoursJson: organisations.operatingHoursJson })
+      .from(organisations)
+      .where(and(eq(organisations.type, 'platform'), isNull(organisations.deletedAt)))
+      .limit(1);
+
+    if (platformOrg) {
+      await db
+        .update(organisations)
+        .set({
+          operatingHoursJson: {
+            ...platformOrg.operatingHoursJson,
+            categoryConfigs: categoryCache,
+          },
+          updatedAt: new Date(),
+        })
+        .where(eq(organisations.id, platformOrg.id));
+    }
+    return categoryCache;
+  }
+
   typedApp.get(
     '/admin/categories',
     {
-      preHandler: adminGuards,
+      preHandler: [authenticate],
       schema: {
         tags: ['admin'],
         response: {
@@ -377,35 +415,65 @@ export async function registerAdminRoutes(
       },
     },
     async (request, reply) => {
-      categoryCache = request.body.categories.map((c) => ({ ...c }));
+      const saved = await persistCategories(request.body.categories);
+      return reply.status(200).send({ data: saved });
+    },
+  );
 
-      const [platformOrg] = await db
-        .select({ id: organisations.id, operatingHoursJson: organisations.operatingHoursJson })
-        .from(organisations)
-        .where(and(eq(organisations.type, 'platform'), isNull(organisations.deletedAt)))
-        .limit(1);
-
-      if (platformOrg) {
-        await db
-          .update(organisations)
-          .set({
-            operatingHoursJson: {
-              ...platformOrg.operatingHoursJson,
-              categoryConfigs: categoryCache,
-            },
-            updatedAt: new Date(),
-          })
-          .where(eq(organisations.id, platformOrg.id));
+  typedApp.post(
+    '/admin/categories',
+    {
+      preHandler: adminGuards,
+      schema: {
+        tags: ['admin'],
+        body: categoryConfigItemSchema,
+        response: {
+          201: z.object({ data: z.array(categoryConfigItemSchema) }),
+          403: errorEnvelopeSchema,
+          409: errorEnvelopeSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const slug = request.body.slug.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+      if (categoryCache.some((c) => c.slug === slug)) {
+        throw new AppError(409, ERROR_CODES.VERSION_CONFLICT, `Category "${slug}" already exists.`);
       }
+      const saved = await persistCategories([...categoryCache, { ...request.body, slug }]);
+      return reply.status(201).send({ data: saved });
+    },
+  );
 
-      return reply.status(200).send({ data: categoryCache });
+  typedApp.delete(
+    '/admin/categories/:slug',
+    {
+      preHandler: adminGuards,
+      schema: {
+        tags: ['admin'],
+        params: z.object({ slug: z.string().min(1) }),
+        response: {
+          200: z.object({ data: z.array(categoryConfigItemSchema) }),
+          403: errorEnvelopeSchema,
+          404: errorEnvelopeSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const { slug } = request.params;
+      if (!categoryCache.some((c) => c.slug === slug)) {
+        throw new AppError(404, ERROR_CODES.NOT_FOUND, `Category "${slug}" not found.`);
+      }
+      const saved = await persistCategories(
+        categoryCache.map((c) => (c.slug === slug ? { ...c, isActive: false } : c)),
+      );
+      return reply.status(200).send({ data: saved });
     },
   );
 
   typedApp.get(
     '/admin/exceptions',
     {
-      preHandler: adminGuards,
+      preHandler: [authenticate, requireRole('platform_admin', 'org_admin')],
       schema: {
         tags: ['admin'],
         response: {
@@ -418,6 +486,24 @@ export async function registerAdminRoutes(
     },
     async (request, reply) => {
       const auth = request.auth!;
+      const isOrgAdmin = auth.activeRole === 'org_admin';
+      const orgScope = isOrgAdmin
+        ? or(
+            eq(foodListings.organisationId, auth.activeOrganisationId),
+            exists(
+              db
+                .select({ id: reservations.id })
+                .from(reservations)
+                .where(
+                  and(
+                    eq(reservations.listingId, foodListings.id),
+                    eq(reservations.recipientOrganisationId, auth.activeOrganisationId),
+                  ),
+                ),
+            ),
+          )
+        : undefined;
+
       const rows = await db
         .select({
           listing: foodListings,
@@ -436,6 +522,7 @@ export async function registerAdminRoutes(
           and(
             isNull(foodListings.deletedAt),
             inArray(foodListings.status, ['expired', 'pickup_failed', 'delivery_failed']),
+            ...(orgScope ? [orgScope] : []),
           ),
         )
         .orderBy(desc(foodListings.updatedAt))
@@ -456,10 +543,12 @@ export async function registerAdminRoutes(
   typedApp.get(
     '/admin/audit',
     {
-      preHandler: adminGuards,
+      preHandler: [authenticate, requireRole('platform_admin', 'org_admin')],
       schema: {
         tags: ['admin'],
-        querystring: cursorPaginationQuerySchema,
+        querystring: cursorPaginationQuerySchema.extend({
+          listingId: uuidSchema.optional(),
+        }),
         response: {
           200: createPaginatedResponseSchema(adminAuditEventSchema),
           400: errorEnvelopeSchema,
@@ -468,8 +557,22 @@ export async function registerAdminRoutes(
       },
     },
     async (request, reply) => {
+      const auth = request.auth!;
       const q = request.query;
       const conditions: SQL[] = [];
+
+      if (auth.activeRole === 'org_admin') {
+        conditions.push(
+          or(
+            eq(impactEvents.organisationId, auth.activeOrganisationId),
+            eq(impactEvents.recipientOrganisationId, auth.activeOrganisationId),
+          )!,
+        );
+      }
+
+      if (q.listingId) {
+        conditions.push(eq(impactEvents.listingId, q.listingId));
+      }
 
       if (q.cursor) {
         const cur = decodeAuditCursor(q.cursor);
@@ -524,6 +627,171 @@ export async function registerAdminRoutes(
           : null;
 
       return reply.status(200).send({ data, nextCursor, hasMore });
+    },
+  );
+
+  async function ensureDlqTable() {
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS dead_letter_jobs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        queue_name text NOT NULL,
+        job_id text,
+        job_name text NOT NULL,
+        payload_json jsonb NOT NULL,
+        error_message text NOT NULL,
+        error_stack text,
+        attempts_made integer NOT NULL DEFAULT 0,
+        failed_at timestamptz NOT NULL DEFAULT now(),
+        replayed_at timestamptz
+      )
+    `);
+  }
+
+  typedApp.get(
+    '/admin/dlq',
+    {
+      preHandler: adminGuards,
+      schema: {
+        tags: ['admin'],
+        response: {
+          200: z.object({ data: z.array(dlqRowSchema) }),
+          403: errorEnvelopeSchema,
+        },
+      },
+    },
+    async (_request, reply) => {
+      await ensureDlqTable();
+      const res = await db.execute<{
+        id: string;
+        queue_name: string;
+        job_id: string | null;
+        job_name: string;
+        payload_json: Record<string, unknown>;
+        error_message: string;
+        error_stack: string | null;
+        attempts_made: number;
+        failed_at: Date | string;
+        replayed_at: Date | string | null;
+      }>(sql`
+        SELECT id, queue_name, job_id, job_name, payload_json, error_message, error_stack,
+               attempts_made, failed_at, replayed_at
+        FROM dead_letter_jobs
+        ORDER BY failed_at DESC
+        LIMIT 50
+      `);
+
+      return reply.status(200).send({
+        data: res.rows.map((r) => ({
+          id: r.id,
+          queueName: r.queue_name,
+          jobId: r.job_id,
+          jobName: r.job_name,
+          payloadJson: r.payload_json ?? {},
+          errorMessage: r.error_message,
+          errorStack: r.error_stack,
+          attemptsMade: Number(r.attempts_made),
+          failedAt: new Date(r.failed_at).toISOString(),
+          replayedAt: r.replayed_at ? new Date(r.replayed_at).toISOString() : null,
+        })),
+      });
+    },
+  );
+
+  typedApp.post(
+    '/admin/dlq/:id/replay',
+    {
+      preHandler: adminGuards,
+      schema: {
+        tags: ['admin'],
+        params: idParamsSchema,
+        response: {
+          200: dlqRowSchema,
+          403: errorEnvelopeSchema,
+          404: errorEnvelopeSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      await ensureDlqTable();
+      const { id } = request.params;
+      const now = new Date();
+
+      const res = await db.execute<{
+        id: string;
+        queue_name: string;
+        job_id: string | null;
+        job_name: string;
+        payload_json: Record<string, unknown>;
+        error_message: string;
+        error_stack: string | null;
+        attempts_made: number;
+        failed_at: Date | string;
+        replayed_at: Date | string | null;
+      }>(sql`
+        SELECT id, queue_name, job_id, job_name, payload_json, error_message, error_stack,
+               attempts_made, failed_at, replayed_at
+        FROM dead_letter_jobs
+        WHERE id = ${id}
+        LIMIT 1
+      `);
+
+      const row = res.rows[0];
+      if (!row) {
+        throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Dead-letter job not found.');
+      }
+
+      const payload = (row.payload_json ?? {}) as Record<string, unknown>;
+      const outboxEventId =
+        typeof payload.outboxEventId === 'string' ? payload.outboxEventId : null;
+      const aggregateType =
+        typeof payload.aggregateType === 'string' ? payload.aggregateType : row.queue_name;
+      const aggregateId =
+        typeof payload.aggregateId === 'string' ? payload.aggregateId : row.id;
+      const eventType =
+        typeof payload.eventType === 'string' ? payload.eventType : row.job_name;
+
+      await db.transaction(async (tx) => {
+        if (outboxEventId) {
+          await tx
+            .update(outboxEvents)
+            .set({
+              status: 'pending',
+              attempts: 0,
+              lockedUntil: null,
+              nextAttemptAt: now,
+              lastError: null,
+            })
+            .where(eq(outboxEvents.id, outboxEventId));
+        } else {
+          await tx.insert(outboxEvents).values({
+            aggregateType,
+            aggregateId,
+            eventType,
+            payloadJson: payload,
+            status: 'pending',
+            nextAttemptAt: now,
+          });
+        }
+
+        await tx.execute(sql`
+          UPDATE dead_letter_jobs
+          SET replayed_at = ${now}
+          WHERE id = ${id}
+        `);
+      });
+
+      return reply.status(200).send({
+        id: row.id,
+        queueName: row.queue_name,
+        jobId: row.job_id,
+        jobName: row.job_name,
+        payloadJson: payload,
+        errorMessage: row.error_message,
+        errorStack: row.error_stack,
+        attemptsMade: Number(row.attempts_made),
+        failedAt: new Date(row.failed_at).toISOString(),
+        replayedAt: now.toISOString(),
+      });
     },
   );
 

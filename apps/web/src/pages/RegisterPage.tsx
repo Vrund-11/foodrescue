@@ -1,7 +1,8 @@
-import { Building2, Lock, Mail, Phone, User, UserPlus } from 'lucide-react';
+import { Building2, Lock, Mail, MapPin, Phone, User, UserPlus } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApiErrorBanner } from '../components/ApiErrorBanner.js';
+import { LeafletMap } from '../components/LeafletMap.js';
 import { SafetyDisclaimerBanner } from '../components/SafetyDisclaimerBanner.js';
 import { defaultRouteForRole, useAuth } from '../lib/auth.js';
 
@@ -17,6 +18,10 @@ export default function RegisterPage() {
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [addressLine, setAddressLine] = useState('');
+  const [setLocationPin, setSetLocationPin] = useState(false);
+  const [baseLatitude, setBaseLatitude] = useState<number>(12.9716);
+  const [baseLongitude, setBaseLongitude] = useState<number>(77.5946);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
@@ -32,6 +37,8 @@ export default function RegisterPage() {
         email: email.trim(),
         phone: phone.trim() || undefined,
         password,
+        addressLine: addressLine.trim() || undefined,
+        ...(setLocationPin ? { baseLatitude, baseLongitude } : {}),
       });
       navigate(defaultRouteForRole(auth.activeRole), { replace: true });
     } catch (err) {
@@ -198,6 +205,64 @@ export default function RegisterPage() {
                 className="w-full rounded-lg border border-slate-300 py-2.5 pl-10 pr-3 text-sm focus:border-[#2563EB] focus:outline-none"
               />
             </div>
+          </div>
+
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="reg-address" className="text-sm font-semibold text-slate-800">
+                Organisation address &amp; base location (optional)
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#1E40AF]">
+                <input
+                  type="checkbox"
+                  checked={setLocationPin}
+                  onChange={(e) => setSetLocationPin(e.target.checked)}
+                  className="h-4 w-4 accent-[#2563EB]"
+                />
+                <span>Include map coordinates for matching</span>
+              </label>
+            </div>
+            <div className="relative">
+              <MapPin
+                className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400"
+                aria-hidden="true"
+              />
+              <input
+                id="reg-address"
+                type="text"
+                maxLength={300}
+                value={addressLine}
+                onChange={(e) => setAddressLine(e.target.value)}
+                placeholder="Street, neighborhood, city"
+                className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-10 pr-3 text-sm focus:border-[#2563EB] focus:outline-none"
+              />
+            </div>
+            {setLocationPin ? (
+              <div className="space-y-2">
+                <LeafletMap
+                  center={[baseLatitude, baseLongitude]}
+                  zoom={12}
+                  markers={[
+                    {
+                      id: 'org-base-pin',
+                      lat: baseLatitude,
+                      lng: baseLongitude,
+                      label: organisationName.trim() || 'Organisation base',
+                      accent: 'primary',
+                    },
+                  ]}
+                  onPickLocation={(lat, lng) => {
+                    setBaseLatitude(lat);
+                    setBaseLongitude(lng);
+                  }}
+                  className="h-48"
+                  ariaLabel="Pick organisation base coordinates on map"
+                />
+                <p className="font-mono-num text-xs text-slate-600">
+                  Selected pin: {baseLatitude.toFixed(4)}, {baseLongitude.toFixed(4)}
+                </p>
+              </div>
+            ) : null}
           </div>
 
           <button

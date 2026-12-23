@@ -166,4 +166,35 @@ describe('notifications handler', () => {
       expect(copy.emailSubject).toContain('[FoodRescue]');
     }
   });
+
+  it('dispatches invitation email via SMTP for organisation.member_invited', async () => {
+    const { pool, queries } = createFakeNotificationsPool();
+    const sendMail = vi.fn().mockResolvedValue({ messageId: '<inv-1@mailpit>' });
+
+    const res = await runNotificationJob(
+      pool,
+      { sendMail },
+      {
+        outboxEventId: 'evt-inv-1',
+        eventType: 'organisation.member_invited',
+        organisationId: '11111111-1111-4111-8111-111111111102',
+        organisationName: 'HopeKitchen NGO',
+        userId: '22222222-2222-4222-8222-222222222299',
+        email: 'newstaff@hopekitchen.example',
+        fullName: 'New Volunteer',
+        role: 'volunteer',
+        membershipId: '33333333-3333-4333-8333-333333333399',
+        inviteToken: 'tok-abc-12345678901234567890123456',
+      },
+      { smtpFrom: 'noreply@foodrescue.local' },
+    );
+
+    expect(res).toEqual({ inAppSent: 0, emailSent: 1, skippedInactive: false });
+    expect(sendMail).toHaveBeenCalledTimes(1);
+    const mailArg = sendMail.mock.calls[0]![0] as { to: string; subject: string; text: string };
+    expect(mailArg.to).toBe('newstaff@hopekitchen.example');
+    expect(mailArg.subject).toContain('HopeKitchen NGO');
+    expect(mailArg.text).toContain('/accept-invite?membershipId=');
+    expect(queries.some((q) => q.sql.includes('INSERT INTO notifications'))).toBe(true);
+  });
 });

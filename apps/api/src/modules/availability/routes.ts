@@ -11,7 +11,7 @@ import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import type { DbClient } from '../../db/client.js';
-import { availability, zones } from '../../db/schema/index.js';
+import { availability, memberships, zones } from '../../db/schema/index.js';
 import { AppError } from '../../errors.js';
 import { createAuthGuards } from '../../plugins/auth.js';
 
@@ -117,7 +117,35 @@ export async function registerAvailabilityRoutes(
     },
     async (request, reply) => {
       const auth = request.auth!;
-      const { slots } = request.body;
+      const { slots, volunteerId } = request.body;
+      let targetVolunteerId = auth.userId;
+
+      if (volunteerId && volunteerId !== auth.userId) {
+        if (auth.activeRole !== 'org_admin' && auth.activeRole !== 'platform_admin') {
+          throw new AppError(
+            403,
+            ERROR_CODES.FORBIDDEN,
+            'Only organisation admins can update another volunteer schedule.',
+          );
+        }
+        const [member] = await db
+          .select({ id: memberships.id })
+          .from(memberships)
+          .where(
+            and(
+              eq(memberships.organisationId, auth.activeOrganisationId),
+              eq(memberships.userId, volunteerId),
+              eq(memberships.role, 'volunteer'),
+              eq(memberships.status, 'active'),
+              isNull(memberships.deletedAt),
+            ),
+          )
+          .limit(1);
+        if (!member) {
+          throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Active volunteer not found in organisation.');
+        }
+        targetVolunteerId = volunteerId;
+      }
 
       for (const slot of slots) {
         if (parseTimeSec(slot.endTime) <= parseTimeSec(slot.startTime)) {
@@ -156,7 +184,7 @@ export async function registerAvailabilityRoutes(
           .where(
             and(
               eq(availability.organisationId, auth.activeOrganisationId),
-              eq(availability.volunteerId, auth.userId),
+              eq(availability.volunteerId, targetVolunteerId),
               isNull(availability.deletedAt),
             ),
           );
@@ -168,7 +196,7 @@ export async function registerAvailabilityRoutes(
           .values(
             slots.map((s) => ({
               organisationId: auth.activeOrganisationId,
-              volunteerId: auth.userId,
+              volunteerId: targetVolunteerId,
               weekday: s.weekday,
               startTime: normalizeTime(s.startTime),
               endTime: normalizeTime(s.endTime),

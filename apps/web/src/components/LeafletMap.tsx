@@ -29,6 +29,19 @@ const MARKER_COLORS: Record<NonNullable<MapMarker['accent']>, string> = {
   selected: '#0F172A',
 };
 
+const PRIMARY_TILE_URL =
+  (import.meta.env.VITE_TILE_URL as string | undefined)?.trim() ||
+  'https://tile.openstreetmap.de/{z}/{x}/{y}.png';
+
+const FALLBACK_TILE_URL = 'https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png';
+
+function tileAttributionFor(url: string): string {
+  if (url.includes('openstreetmap.fr')) {
+    return '&copy; OpenStreetMap France | &copy; OpenStreetMap contributors';
+  }
+  return '&copy; OpenStreetMap contributors';
+}
+
 export function LeafletMap({
   center,
   zoom = 12,
@@ -59,10 +72,25 @@ export function LeafletMap({
       zoomControl: true,
     });
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap contributors',
+    let tileUrl = PRIMARY_TILE_URL;
+    let errorCount = 0;
+    let activeLayer = L.tileLayer(tileUrl, {
+      attribution: tileAttributionFor(tileUrl),
       maxZoom: 19,
     }).addTo(map);
+
+    const handleTileError = () => {
+      errorCount += 1;
+      if (errorCount >= 3 && tileUrl !== FALLBACK_TILE_URL) {
+        tileUrl = FALLBACK_TILE_URL;
+        map.removeLayer(activeLayer);
+        activeLayer = L.tileLayer(FALLBACK_TILE_URL, {
+          attribution: tileAttributionFor(FALLBACK_TILE_URL),
+          maxZoom: 19,
+        }).addTo(map);
+      }
+    };
+    activeLayer.on('tileerror', handleTileError);
 
     const group = L.layerGroup().addTo(map);
 

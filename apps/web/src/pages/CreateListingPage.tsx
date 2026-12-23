@@ -8,14 +8,17 @@ import {
   type FoodUnit,
   type StorageCondition,
 } from '@foodrescue/contracts';
+import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, Camera, MapPin, Save, Send, ShieldAlert } from 'lucide-react';
-import { useState, type ChangeEvent, type FormEvent } from 'react';
+import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApiErrorBanner } from '../components/ApiErrorBanner.js';
 import { LeafletMap } from '../components/LeafletMap.js';
 import { SafetyDisclaimerBanner } from '../components/SafetyDisclaimerBanner.js';
 import { api, generateIdempotencyKey } from '../lib/api.js';
+import { useAuth } from '../lib/auth.js';
 import {
+  ALLOWED_IMAGE_MIMES,
   CATEGORY_OPTIONS,
   formatAllergen,
   formatStorageCondition,
@@ -24,6 +27,25 @@ import {
 
 export default function CreateListingPage() {
   const navigate = useNavigate();
+  const { session } = useAuth();
+  const draftIdempKeyRef = useRef<string>(generateIdempotencyKey());
+  const createdListingRef = useRef<{ id: string; version: number } | null>(null);
+
+  const categoriesQuery = useQuery({
+    queryKey: ['categories'],
+    queryFn: () => api.adminGetCategories(),
+    enabled: Boolean(session),
+  });
+  const metaQuery = useQuery({
+    queryKey: ['meta'],
+    queryFn: () => api.meta(),
+  });
+  const uploadMaxBytes = metaQuery.data?.uploadMaxBytes ?? 5 * 1024 * 1024;
+  const activeCategoryOptions = (categoriesQuery.data?.data ?? [])
+    .filter((c) => c.isActive)
+    .map((c) => ({ value: c.slug, label: c.label }));
+  const categoryOptions =
+    activeCategoryOptions.length > 0 ? activeCategoryOptions : [...CATEGORY_OPTIONS];
 
   const now = new Date();
   const [title, setTitle] = useState('');
@@ -77,11 +99,50 @@ export default function CreateListingPage() {
 
   const handlePhotoChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] ?? null;
+    if (file && !(ALLOWED_IMAGE_MIMES as readonly string[]).includes(file.type)) {
+      setValidationError('Food photo must be JPEG, PNG, or WebP.');
+      setSelectedPhotoFile(null);
+      setPhotoPreviewName(null);
+      return;
+    }
+    if (file && file.size > uploadMaxBytes) {
+      setValidationError(`Food photo exceeds ${(uploadMaxBytes / (1024 * 1024)).toFixed(1)} MB limit.`);
+      setSelectedPhotoFile(null);
+      setPhotoPreviewName(null);
+      return;
+    }
+    setValidationError(null);
     setSelectedPhotoFile(file);
     setPhotoPreviewName(file ? `${file.name} (${Math.ceil(file.size / 1024)} KB)` : null);
   };
 
-  const submitListing = async (publishNow: boolean) => {
+  const uploadListingPhotoWithFallback = async (listingId: string, file: File) => {
+    const mimeType = file.type as 'image/jpeg' | 'image/png' | 'image/webp';
+    try {
+      const presigned = await api.presignListingPhoto(
+        listingId,
+        { mimeType, byteSize: file.size },
+        generateIdempotencyKey(),
+      );
+      const putRes = await fetch(presigned.uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': mimeType },
+        body: file,
+      });
+      if (!putRes.ok) {
+        throw new Error(`Presigned PUT returned ${putRes.status}`);
+      }
+      await api.confirmListingPhoto(
+        listingId,
+        { objectKey: presigned.objectKey, mimeType },
+        generateIdempotencyKey(),
+      );
+    } catch {
+      await api.uploadListingPhotoMultipart(listingId, file);
+    }
+  };
+
+  const submitListing = async (publishNow: boolean, skipPhoto = false) => {
     setValidationError(null);
     setApiError(null);
 
@@ -123,12 +184,12 @@ export default function CreateListingPage() {
       }
     }
 
-    if (selectedPhotoFile) {
-      if (selectedPhotoFile.size > 5 * 1024 * 1024) {
-        setValidationError('Food photo exceeds 5 MB limit.');
+    if (!skipPhoto && selectedPhotoFile) {
+      if (selectedPhotoFile.size > uploadMaxBytes) {
+        setValidationError(`Food photo exceeds ${(uploadMaxBytes / (1024 * 1024)).toFixed(1)} MB limit.`);
         return;
       }
-      if (!['image/jpeg', 'image/png', 'image/webp'].includes(selectedPhotoFile.type)) {
+      if (!(ALLOWED_IMAGE_MIMES as readonly string[]).includes(selectedPhotoFile.type)) {
         setValidationError('Food photo must be JPEG, PNG, or WebP.');
         return;
       }
@@ -136,52 +197,37 @@ export default function CreateListingPage() {
 
     setSubmittingMode(publishNow ? 'publish' : 'draft');
     try {
-      const created = await api.createListing(
-        {
-          title: title.trim(),
-          category,
-          quantity: qtyCheck.quantity,
-          unit: qtyCheck.unit,
-          estimatedMeals: qtyCheck.estimatedMeals,
-          storageCondition,
-          preparedAt: preparedDate.toISOString(),
-          expiresAt: expiresDate.toISOString(),
-          pickupStartAt: pickupStartDate.toISOString(),
-          pickupEndAt: pickupEndDate.toISOString(),
-          allergens,
-          allergensNoneConfirmed,
-          allergenOtherText: allergenOtherText.trim() || null,
-          handlingNotes: handlingNotes.trim() || null,
-          declarationAccepted,
-          latitude,
-          longitude,
-          coarseAreaLabel: coarseAreaLabel.trim() || null,
-          exactAddress: exactAddress.trim(),
-          pickupInstructions: pickupInstructions.trim() || null,
-        },
-        generateIdempotencyKey(),
-      );
+      const created =
+        createdListingRef.current ??
+        (await api.createListing(
+          {
+            title: title.trim(),
+            category,
+            quantity: qtyCheck.quantity,
+            unit: qtyCheck.unit,
+            estimatedMeals: qtyCheck.estimatedMeals,
+            storageCondition,
+            preparedAt: preparedDate.toISOString(),
+            expiresAt: expiresDate.toISOString(),
+            pickupStartAt: pickupStartDate.toISOString(),
+            pickupEndAt: pickupEndDate.toISOString(),
+            allergens,
+            allergensNoneConfirmed,
+            allergenOtherText: allergenOtherText.trim() || null,
+            handlingNotes: handlingNotes.trim() || null,
+            declarationAccepted,
+            latitude,
+            longitude,
+            coarseAreaLabel: coarseAreaLabel.trim() || null,
+            exactAddress: exactAddress.trim(),
+            pickupInstructions: pickupInstructions.trim() || null,
+          },
+          draftIdempKeyRef.current,
+        ));
+      createdListingRef.current = { id: created.id, version: created.version };
 
-      if (selectedPhotoFile) {
-        const mimeType = selectedPhotoFile.type as 'image/jpeg' | 'image/png' | 'image/webp';
-        const presigned = await api.presignListingPhoto(
-          created.id,
-          { mimeType, byteSize: selectedPhotoFile.size },
-          generateIdempotencyKey(),
-        );
-        const putRes = await fetch(presigned.uploadUrl, {
-          method: 'PUT',
-          headers: { 'Content-Type': mimeType },
-          body: selectedPhotoFile,
-        });
-        if (!putRes.ok) {
-          throw new Error(`Photo upload failed with HTTP ${putRes.status}`);
-        }
-        await api.confirmListingPhoto(
-          created.id,
-          { objectKey: presigned.objectKey, mimeType },
-          generateIdempotencyKey(),
-        );
+      if (!skipPhoto && selectedPhotoFile) {
+        await uploadListingPhotoWithFallback(created.id, selectedPhotoFile);
       }
 
       if (publishNow) {
@@ -234,6 +280,21 @@ export default function CreateListingPage() {
       ) : null}
 
       {apiError ? <ApiErrorBanner error={apiError} /> : null}
+      {apiError && createdListingRef.current && selectedPhotoFile ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+          <span>
+            Draft saved (#{createdListingRef.current.id.slice(0, 8)}). Photo upload failed —
+            retry upload or continue without photo.
+          </span>
+          <button
+            type="button"
+            onClick={() => void submitListing(false, true)}
+            className="rounded-md border border-amber-700 bg-white px-3 py-1 font-bold text-amber-950"
+          >
+            Continue without photo
+          </button>
+        </div>
+      ) : null}
 
       <form onSubmit={(e) => void handleFormSubmit(e)} className="space-y-6">
         <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
@@ -273,7 +334,7 @@ export default function CreateListingPage() {
                 onChange={(e) => setCategory(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm focus:border-[#2563EB] focus:outline-none"
               >
-                {CATEGORY_OPTIONS.map((opt) => (
+                {categoryOptions.map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}
                   </option>

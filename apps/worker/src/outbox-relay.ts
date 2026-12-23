@@ -234,6 +234,15 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       );
       break;
 
+    case OUTBOX_EVENT_TYPES.ORGANISATION_MEMBER_INVITED:
+    case 'organisation_member_invited':
+      targets.push({
+        queue: 'notifications',
+        jobName: 'organisation_member_invited',
+        data: baseData,
+      });
+      break;
+
     default:
       break;
   }

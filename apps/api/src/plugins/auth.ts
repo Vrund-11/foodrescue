@@ -343,9 +343,10 @@ export async function resolveAuthFromRequest(
       ? requestedOrgHeader.trim()
       : claims.orgId;
 
-  const activeMembership = activeMemberships.find(
-    (m) => m.organisationId === requestedOrgId,
-  );
+  const activeMembership =
+    activeMemberships.find(
+      (m) => m.organisationId === requestedOrgId && m.role === claims.role,
+    ) ?? activeMemberships.find((m) => m.organisationId === requestedOrgId);
 
   if (!activeMembership) {
     if (typeof requestedOrgHeader === 'string' && requestedOrgHeader.trim().length > 0) {

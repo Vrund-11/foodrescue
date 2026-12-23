@@ -9,6 +9,8 @@ import { SseProvider } from './lib/sse.js';
 const LandingPage = lazy(() => import('./pages/LandingPage.js'));
 const LoginPage = lazy(() => import('./pages/LoginPage.js'));
 const RegisterPage = lazy(() => import('./pages/RegisterPage.js'));
+const AcceptInvitePage = lazy(() => import('./pages/AcceptInvitePage.js'));
+const ProfilePage = lazy(() => import('./pages/ProfilePage.js'));
 const ListingsPage = lazy(() => import('./pages/ListingsPage.js'));
 const CreateListingPage = lazy(() => import('./pages/CreateListingPage.js'));
 const ListingDetailPage = lazy(() => import('./pages/ListingDetailPage.js'));
@@ -84,12 +86,30 @@ function AppRoutes() {
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/register" element={<RegisterPage />} />
+        <Route path="/accept-invite" element={<AcceptInvitePage />} />
+
+        <Route
+          path="/profile"
+          element={
+            <RequireAuth>
+              <ProfilePage />
+            </RequireAuth>
+          }
+        />
 
         <Route
           path="/listings"
           element={
             <RequireAuth>
               <ListingsPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/recipient/reservations"
+          element={
+            <RequireAuth roles={['ngo_coordinator', 'community_kitchen', 'org_admin']}>
+              <ListingsPage initialTab="claimed" />
             </RequireAuth>
           }
         />
@@ -113,7 +133,9 @@ function AppRoutes() {
         <Route
           path="/pickups"
           element={
-            <RequireAuth roles={['volunteer', 'ngo_coordinator', 'community_kitchen', 'org_admin']}>
+            <RequireAuth
+              roles={['volunteer', 'ngo_coordinator', 'community_kitchen', 'org_admin', 'donor', 'platform_admin']}
+            >
               <PickupsPage />
             </RequireAuth>
           }
@@ -121,7 +143,9 @@ function AppRoutes() {
         <Route
           path="/pickups/:taskId"
           element={
-            <RequireAuth roles={['volunteer', 'ngo_coordinator', 'community_kitchen', 'org_admin']}>
+            <RequireAuth
+              roles={['volunteer', 'ngo_coordinator', 'community_kitchen', 'org_admin', 'donor', 'platform_admin']}
+            >
               <PickupDetailPage />
             </RequireAuth>
           }
@@ -130,7 +154,7 @@ function AppRoutes() {
         <Route
           path="/availability"
           element={
-            <RequireAuth roles={['volunteer']}>
+            <RequireAuth roles={['volunteer', 'org_admin']}>
               <AvailabilityPage />
             </RequireAuth>
           }
@@ -148,6 +172,30 @@ function AppRoutes() {
           element={
             <RequireAuth roles={['org_admin', 'platform_admin']}>
               <ZonesPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/org/settings"
+          element={
+            <RequireAuth roles={['org_admin', 'platform_admin']}>
+              <ZonesPage initialSection="settings" />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/org/members"
+          element={
+            <RequireAuth roles={['org_admin', 'platform_admin']}>
+              <ZonesPage initialSection="members" />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/org/audit"
+          element={
+            <RequireAuth roles={['org_admin', 'platform_admin']}>
+              <ZonesPage initialSection="audit" />
             </RequireAuth>
           }
         />
@@ -175,9 +223,19 @@ function AppRoutes() {
             </RequireAuth>
           }
         />
+        <Route
+          path="/admin/*"
+          element={
+            <RequireAuth roles={['platform_admin']}>
+              <AdminPage />
+            </RequireAuth>
+          }
+        />
 
         {/* Spec path aliases */}
         <Route path="/discover" element={<Navigate to="/listings" replace />} />
+        <Route path="/donor/listings" element={<Navigate to="/listings" replace />} />
+        <Route path="/donor/listings/new" element={<Navigate to="/listings/new" replace />} />
         <Route path="/volunteer/tasks" element={<Navigate to="/pickups" replace />} />
         <Route path="/volunteer/availability" element={<Navigate to="/availability" replace />} />
         <Route path="/org/zones" element={<Navigate to="/zones" replace />} />

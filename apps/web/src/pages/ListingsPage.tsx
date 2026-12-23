@@ -31,20 +31,37 @@ import type { AnyListing } from '../types/api.js';
 
 const DEFAULT_CENTER: [number, number] = [12.955, 77.62];
 
-export default function ListingsPage() {
+export default function ListingsPage({ initialTab }: { initialTab?: 'feed' | 'mine' | 'claimed' } = {}) {
   const { session } = useAuth();
   const isDonor = session?.activeRole === 'donor';
+  const isRecipientRole =
+    session?.activeRole === 'ngo_coordinator' ||
+    session?.activeRole === 'community_kitchen' ||
+    session?.activeRole === 'org_admin';
+
+  const defaultTab: 'feed' | 'mine' | 'claimed' =
+    initialTab ?? (isDonor ? 'mine' : 'feed');
 
   const [viewMode, setViewMode] = useState<'split' | 'list' | 'map'>('split');
+  const [scopeTab, setScopeTab] = useState<'feed' | 'mine' | 'claimed'>(defaultTab);
   const [statusFilter, setStatusFilter] = useState<ListingStatus | ''>(
-    isDonor ? '' : 'published',
+    defaultTab === 'feed' ? 'published' : '',
   );
-  const [mineOnly, setMineOnly] = useState<boolean>(isDonor);
 
   useEffect(() => {
-    setMineOnly(isDonor);
-    setStatusFilter(isDonor ? '' : 'published');
-  }, [session?.activeOrganisationId, isDonor]);
+    if (initialTab) {
+      setScopeTab(initialTab);
+      setStatusFilter(initialTab === 'feed' ? 'published' : '');
+      return;
+    }
+    const nextTab = isDonor ? 'mine' : 'feed';
+    setScopeTab(nextTab);
+    setStatusFilter(nextTab === 'feed' ? 'published' : '');
+  }, [session?.activeOrganisationId, isDonor, initialTab]);
+
+  const mineOnly = scopeTab === 'mine';
+  const claimedByMe = scopeTab === 'claimed';
+
   const [category, setCategory] = useState<string>('');
   const [storageCondition, setStorageCondition] = useState<StorageCondition | ''>('');
   const [radiusKm, setRadiusKm] = useState<number>(15);
@@ -52,6 +69,17 @@ export default function ListingsPage() {
   const [excludeAllergens, setExcludeAllergens] = useState<Allergen[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
+
+  const categoriesQuery = useQuery({
+    queryKey: ['categories'],
+    queryFn: () => api.adminGetCategories(),
+    enabled: Boolean(session),
+  });
+  const activeCategoryOptions = (categoriesQuery.data?.data ?? [])
+    .filter((c) => c.isActive)
+    .map((c) => ({ value: c.slug, label: c.label }));
+  const categoryOptions =
+    activeCategoryOptions.length > 0 ? activeCategoryOptions : [...CATEGORY_OPTIONS];
 
   const expiresBeforeIso = useMemo(() => {
     if (expiryWindow === '1h') return new Date(Date.now() + 3_600_000).toISOString();
@@ -63,8 +91,8 @@ export default function ListingsPage() {
     queryKey: [
       'listings',
       session?.activeOrganisationId,
+      scopeTab,
       statusFilter,
-      mineOnly,
       category,
       storageCondition,
       radiusKm,
@@ -75,11 +103,12 @@ export default function ListingsPage() {
       api.listListings({
         status: statusFilter || undefined,
         mine: mineOnly || undefined,
+        claimedByMe: claimedByMe || undefined,
         category: category || undefined,
         storage_condition: storageCondition || undefined,
-        near_lat: mineOnly ? undefined : DEFAULT_CENTER[0],
-        near_lng: mineOnly ? undefined : DEFAULT_CENTER[1],
-        radius_km: mineOnly ? undefined : radiusKm,
+        near_lat: mineOnly || claimedByMe ? undefined : DEFAULT_CENTER[0],
+        near_lng: mineOnly || claimedByMe ? undefined : DEFAULT_CENTER[1],
+        radius_km: mineOnly || claimedByMe ? undefined : radiusKm,
         exclude_allergens: excludeAllergens,
         expires_before: expiresBeforeIso,
         limit: 40,
@@ -121,8 +150,9 @@ export default function ListingsPage() {
     setRadiusKm(25);
     setExpiryWindow('all');
     setExcludeAllergens([]);
-    setMineOnly(isDonor);
-    setStatusFilter(isDonor ? '' : 'published');
+    const nextTab = isDonor ? 'mine' : 'feed';
+    setScopeTab(nextTab);
+    setStatusFilter(nextTab === 'feed' ? 'published' : '');
   };
 
   return (
@@ -130,7 +160,11 @@ export default function ListingsPage() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-950">
-            {mineOnly ? 'Organisation Surplus Listings' : 'Surplus Food Feed'}
+            {claimedByMe
+              ? 'My Organisation Reservations'
+              : mineOnly
+                ? 'Organisation Surplus Listings'
+                : 'Surplus Food Feed'}
           </h1>
           <p className="mt-1 text-sm text-slate-600">
             Exact addresses stay redacted until an NGO or community kitchen reserves a listing.
@@ -219,15 +253,49 @@ export default function ListingsPage() {
           </button>
         ))}
 
-        <label className="ml-auto inline-flex min-h-[36px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-800">
-          <input
-            type="checkbox"
-            checked={mineOnly}
-            onChange={(e) => setMineOnly(e.target.checked)}
-            className="h-3.5 w-3.5 accent-[#2563EB]"
-          />
-          <span>My organisation only</span>
-        </label>
+        <div className="ml-auto inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-300 bg-white p-0.5">
+          <button
+            type="button"
+            onClick={() => {
+              setScopeTab('feed');
+              setStatusFilter('published');
+            }}
+            className={cn(
+              'min-h-[34px] rounded-md px-3 text-xs font-semibold',
+              scopeTab === 'feed' ? 'bg-[#EFF6FF] text-[#1E40AF]' : 'text-slate-600',
+            )}
+          >
+            Available Feed
+          </button>
+          {isRecipientRole ? (
+            <button
+              type="button"
+              onClick={() => {
+                setScopeTab('claimed');
+                setStatusFilter('');
+              }}
+              className={cn(
+                'min-h-[34px] rounded-md px-3 text-xs font-semibold',
+                scopeTab === 'claimed' ? 'bg-[#EFF6FF] text-[#1E40AF]' : 'text-slate-600',
+              )}
+            >
+              My Reservations
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              setScopeTab('mine');
+              setStatusFilter('');
+            }}
+            className={cn(
+              'min-h-[34px] rounded-md px-3 text-xs font-semibold',
+              scopeTab === 'mine' ? 'bg-[#EFF6FF] text-[#1E40AF]' : 'text-slate-600',
+            )}
+          >
+            My Organisation
+          </button>
+        </div>
       </div>
 
       {filtersOpen ? (
@@ -266,7 +334,7 @@ export default function ListingsPage() {
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
               >
                 <option value="">All categories</option>
-                {CATEGORY_OPTIONS.map((opt) => (
+                {categoryOptions.map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}
                   </option>

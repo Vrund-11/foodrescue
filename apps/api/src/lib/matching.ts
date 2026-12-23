@@ -358,7 +358,8 @@ export function checkVolunteerGates(
     if (slot.weekday !== startLocal.weekday) return false;
     const slotStart = parseTimeToMinutes(slot.startTime);
     const slotEnd = parseTimeToMinutes(slot.endTime);
-    return slotStart <= startLocal.minutes && slotEnd >= winEndMin;
+    const effectiveEnd = slotEnd === 23 * 60 + 59 ? 24 * 60 : slotEnd;
+    return slotStart <= startLocal.minutes && effectiveEnd >= winEndMin;
   });
 
   if (!hasMatchingSlot) {
@@ -701,20 +702,62 @@ export async function computeAndStoreMatchesForListing(params: {
     )
     .returning();
 
-  return inserted
-    .sort((a, b) => a.rank - b.rank)
-    .map((r) => ({
-      id: r.id,
-      listingId: r.listingId,
-      targetType: r.targetType,
-      targetId: r.targetId,
-      score: Number(r.score),
-      formulaVersion: r.formulaVersion,
-      rank: r.rank,
-      advisoryOnly: true as const,
-      explanation: r.explanationJson as unknown as MatchExplanation,
-      computedAt: r.computedAt.toISOString(),
-    }));
+  const hydrated = await hydrateTargetLabels(
+    db,
+    inserted
+      .sort((a, b) => a.rank - b.rank)
+      .map((r) => ({
+        id: r.id,
+        listingId: r.listingId,
+        targetType: r.targetType,
+        targetId: r.targetId,
+        score: Number(r.score),
+        formulaVersion: r.formulaVersion,
+        rank: r.rank,
+        advisoryOnly: true as const,
+        explanation: r.explanationJson as unknown as MatchExplanation,
+        computedAt: r.computedAt.toISOString(),
+      })),
+  );
+  return hydrated;
+}
+
+async function hydrateTargetLabels<
+  T extends { targetType: 'organisation' | 'volunteer'; targetId: string; targetLabel?: string },
+>(db: DbClient, items: T[]): Promise<T[]> {
+  if (items.length === 0) return items;
+  const orgIds = [...new Set(items.filter((i) => i.targetType === 'organisation').map((i) => i.targetId))];
+  const volIds = [...new Set(items.filter((i) => i.targetType === 'volunteer').map((i) => i.targetId))];
+
+  const [orgRows, volRows] = await Promise.all([
+    orgIds.length > 0
+      ? db
+          .select({
+            id: organisations.id,
+            name: organisations.name,
+            publicDisplayName: organisations.publicDisplayName,
+          })
+          .from(organisations)
+          .where(inArray(organisations.id, orgIds))
+      : Promise.resolve([]),
+    volIds.length > 0
+      ? db
+          .select({ id: users.id, fullName: users.fullName })
+          .from(users)
+          .where(inArray(users.id, volIds))
+      : Promise.resolve([]),
+  ]);
+
+  const orgMap = new Map(orgRows.map((o) => [o.id, o.publicDisplayName ?? o.name]));
+  const volMap = new Map(volRows.map((v) => [v.id, v.fullName]));
+
+  return items.map((item) => ({
+    ...item,
+    targetLabel:
+      item.targetType === 'organisation'
+        ? (orgMap.get(item.targetId) ?? 'Partner Organisation')
+        : (volMap.get(item.targetId) ?? 'Volunteer'),
+  }));
 }
 
 export async function getStoredMatchesForListing(
@@ -735,16 +778,153 @@ export async function getStoredMatchesForListing(
     )
     .orderBy(desc(matchRecommendations.score));
 
-  return rows.map((r) => ({
-    id: r.id,
-    listingId: r.listingId,
-    targetType: r.targetType,
-    targetId: r.targetId,
-    score: Number(r.score),
-    formulaVersion: r.formulaVersion,
-    rank: r.rank,
-    advisoryOnly: true as const,
-    explanation: r.explanationJson as unknown as MatchExplanation,
-    computedAt: r.computedAt.toISOString(),
-  }));
+  return hydrateTargetLabels(
+    db,
+    rows.map((r) => ({
+      id: r.id,
+      listingId: r.listingId,
+      targetType: r.targetType,
+      targetId: r.targetId,
+      score: Number(r.score),
+      formulaVersion: r.formulaVersion,
+      rank: r.rank,
+      advisoryOnly: true as const,
+      explanation: r.explanationJson as unknown as MatchExplanation,
+      computedAt: r.computedAt.toISOString(),
+    })),
+  );
+}
+
+export async function diagnoseZeroMatchesForListing(params: {
+  db: DbClient;
+  listingId: string;
+  targetType: 'organisation' | 'volunteer';
+  viewerOrgId?: string;
+  minPickupBufferMin?: number;
+}): Promise<string | null> {
+  const { db, listingId, targetType, viewerOrgId, minPickupBufferMin = 30 } = params;
+  const now = new Date();
+
+  const [row] = await db
+    .select({
+      listing: foodListings,
+      decl: foodSafetyDeclarations,
+    })
+    .from(foodListings)
+    .leftJoin(foodSafetyDeclarations, eq(foodSafetyDeclarations.listingId, foodListings.id))
+    .where(and(eq(foodListings.id, listingId), isNull(foodListings.deletedAt)))
+    .limit(1);
+
+  if (!row) return null;
+
+  const listing: ListingForMatch = {
+    id: row.listing.id,
+    organisationId: row.listing.organisationId,
+    status: row.listing.status,
+    category: row.listing.category,
+    quantity: Number(row.listing.quantity),
+    unit: row.listing.unit,
+    storageCondition: row.listing.storageCondition,
+    preparedAt: row.listing.preparedAt,
+    expiresAt: row.listing.expiresAt,
+    pickupStartAt: row.listing.pickupStartAt,
+    pickupEndAt: row.listing.pickupEndAt,
+    latitude: row.listing.latitude,
+    longitude: row.listing.longitude,
+    allergens: row.listing.allergensJson,
+    allergensNoneConfirmed: row.listing.allergensNoneConfirmed,
+    allergenOtherText: row.decl?.allergenOtherText ?? null,
+    handlingNotes: row.decl?.handlingNotes ?? null,
+    declarationAccepted: row.decl?.declarationAccepted ?? false,
+    hasDeclaration: Boolean(row.decl),
+  };
+
+  if (targetType === 'organisation') {
+    const orgs = await db
+      .select()
+      .from(organisations)
+      .where(
+        and(
+          viewerOrgId
+            ? eq(organisations.id, viewerOrgId)
+            : inArray(organisations.type, ['ngo', 'community_kitchen']),
+          eq(organisations.status, 'active'),
+          isNull(organisations.deletedAt),
+        ),
+      );
+    if (orgs.length === 0) {
+      return 'No active NGO or community kitchen organisations registered yet.';
+    }
+    const reasons: string[] = [];
+    for (const org of orgs) {
+      const gate = checkOrganisationGates(
+        listing,
+        {
+          id: org.id,
+          type: org.type,
+          status: org.status,
+          serviceRadiusKm: Number(org.serviceRadiusKm),
+          acceptedCategories: org.acceptedCategories,
+          preferredCategories: org.preferredCategories,
+          supportedStorage: org.supportedStorage,
+          operatingHoursJson: org.operatingHoursJson,
+          timezone: org.timezone,
+          baseLatitude: org.baseLatitude,
+          baseLongitude: org.baseLongitude,
+          strictCapacity: org.strictCapacity,
+          maxConcurrentTasks: org.maxConcurrentTasks,
+          activeOpenTasks: 0,
+          trackedRemainingCapacity: null,
+        },
+        { now, minPickupBufferMin },
+      );
+      if (!gate.eligible) reasons.push(gate.disqualifiedReason);
+    }
+    if (reasons.includes('missing_organisation_coordinates')) {
+      return viewerOrgId
+        ? 'Your organisation has no base coordinates set. Add your location in Org & Zones.'
+        : 'Candidate organisations have not configured base coordinates in Org & Zones.';
+    }
+    if (reasons.length > 0) {
+      return `No eligible organisation match (${[...new Set(reasons)].slice(0, 3).join(', ')}).`;
+    }
+    return null;
+  }
+
+  if (!viewerOrgId) return null;
+  const volMembers = await db
+    .select({
+      userId: users.id,
+      maxConcurrentTasks: users.maxConcurrentTasks,
+    })
+    .from(memberships)
+    .innerJoin(users, eq(memberships.userId, users.id))
+    .where(
+      and(
+        eq(memberships.organisationId, viewerOrgId),
+        eq(memberships.role, 'volunteer'),
+        eq(memberships.status, 'active'),
+        isNull(memberships.deletedAt),
+        eq(users.status, 'active'),
+        isNull(users.deletedAt),
+      ),
+    );
+  if (volMembers.length === 0) {
+    return 'No active volunteers in your organisation yet. Invite a volunteer in Org & Zones.';
+  }
+  const availCount = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(availability)
+    .where(
+      and(
+        eq(availability.organisationId, viewerOrgId),
+        inArray(availability.volunteerId, volMembers.map((v) => v.userId)),
+        eq(availability.isActive, true),
+        isNull(availability.deletedAt),
+      ),
+    );
+  if ((availCount[0]?.count ?? 0) === 0) {
+    return 'Active volunteers have not configured weekly availability windows yet.';
+  }
+  return 'No volunteer availability window or service zone covers this pickup window.';
 }

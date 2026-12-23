@@ -55,6 +55,11 @@ export const registerSchema = z
     organisationType: z.enum(['donor', 'ngo', 'community_kitchen']),
     role: roleSchema.optional(),
     timezone: z.string().trim().min(1).max(64).default('Asia/Kolkata'),
+    addressLine: z.string().trim().max(300).optional(),
+    baseLatitude: z.number().min(-90).max(90).optional(),
+    baseLongitude: z.number().min(-180).max(180).optional(),
+    acceptedCategories: z.array(z.string().trim().min(1)).optional(),
+    supportedStorage: z.array(storageConditionSchema).min(1).optional(),
   })
   .strict();
 export type RegisterInput = z.infer<typeof registerSchema>;
@@ -71,6 +76,8 @@ export type LoginInput = z.infer<typeof loginSchema>;
 export const switchOrgSchema = z
   .object({
     organisationId: uuidSchema,
+    membershipId: uuidSchema.optional(),
+    role: membershipRoleSchema.optional(),
   })
   .strict();
 export type SwitchOrgInput = z.infer<typeof switchOrgSchema>;
@@ -159,8 +166,14 @@ export const organisationDtoSchema = z.object({
   acceptedCategories: z.array(z.string()),
   preferredCategories: z.array(z.string()),
   supportedStorage: z.array(storageConditionSchema),
+  operatingHoursJson: z.record(z.unknown()),
   timezone: z.string(),
   publicDisplayName: z.string().nullable(),
+  contactPhone: z.string().nullable(),
+  contactEmail: z.string().nullable(),
+  baseLatitude: z.number().nullable(),
+  baseLongitude: z.number().nullable(),
+  addressLine: z.string().nullable(),
   strictCapacity: z.boolean(),
   maxConcurrentTasks: z.number().int(),
   createdAt: isoDateTimeSchema,
@@ -291,6 +304,7 @@ export const listingQuerySchema = cursorPaginationQuerySchema.extend({
   exclude_allergens: z.string().optional(),
   expires_before: isoDateTimeSchema.optional(),
   mine: z.coerce.boolean().optional(),
+  claimedByMe: z.coerce.boolean().optional(),
 });
 
 export const redactedListingDtoSchema = z.object({
@@ -312,6 +326,7 @@ export const redactedListingDtoSchema = z.object({
   latitude: z.number(),
   longitude: z.number(),
   coarseAreaLabel: z.string().nullable(),
+  photoObjectKey: z.string().nullable().optional(),
   status: listingStatusSchema,
   version: z.number().int(),
   publishedAt: isoDateTimeSchema.nullable(),
@@ -437,6 +452,7 @@ export const availabilitySlotSchema = z
 
 export const replaceAvailabilitySchema = z
   .object({
+    volunteerId: uuidSchema.optional(),
     slots: z.array(availabilitySlotSchema).max(42),
   })
   .strict();
@@ -472,6 +488,7 @@ export const matchRecommendationDtoSchema = z.object({
   listingId: uuidSchema,
   targetType: matchTargetTypeSchema,
   targetId: uuidSchema,
+  targetLabel: z.string().optional(),
   score: z.number().min(0).max(1),
   formulaVersion: z.string(),
   rank: z.number().int().min(1),

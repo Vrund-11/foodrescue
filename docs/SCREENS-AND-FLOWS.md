@@ -2,7 +2,7 @@
 
 > Mobile-first responsive web (`apps/web`), Tailwind CSS, Leaflet + OpenStreetMap, WCAG 2.1 AA target.
 > References: [PRD.md](./PRD.md), [API-CONTRACT.md](./API-CONTRACT.md), [MATCHING-AND-FOOD-SAFETY.md](./MATCHING-AND-FOOD-SAFETY.md).
-> **Status:** UX specification (UI not yet implemented).
+> **Status:** Implemented (`apps/web`).
 
 ## 1. Global UX & Accessibility Standards (WCAG 2.1 AA)
 

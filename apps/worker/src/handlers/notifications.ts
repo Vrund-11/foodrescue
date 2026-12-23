@@ -13,9 +13,16 @@ export interface NotificationJobData {
   reservationId?: string;
   pickupTaskId?: string;
   organisationId?: string;
+  organisationName?: string;
   recipientOrganisationId?: string;
   volunteerId?: string;
+  userId?: string;
   userIds?: string[];
+  email?: string;
+  fullName?: string;
+  role?: string;
+  membershipId?: string;
+  inviteToken?: string;
   pickupWindowEnd?: string;
   expiresAt?: string;
 }
@@ -163,6 +170,26 @@ export function buildNotificationCopy(data: NotificationJobData): NotificationCo
         resourceId: data.listingId ?? null,
       };
 
+    case OUTBOX_EVENT_TYPES.ORGANISATION_MEMBER_INVITED:
+    case 'organisation_member_invited': {
+      const orgLabel = data.organisationName ?? 'your organisation';
+      const roleLabel = data.role ?? 'team member';
+      const baseOrigin = (process.env.CORS_ORIGINS ?? 'http://localhost:5173')
+        .split(',')[0]
+        ?.trim() || 'http://localhost:5173';
+      const inviteUrl =
+        data.membershipId && data.inviteToken
+          ? `${baseOrigin}/accept-invite?membershipId=${encodeURIComponent(data.membershipId)}&token=${encodeURIComponent(data.inviteToken)}`
+          : `${baseOrigin}/accept-invite`;
+      return {
+        title: `Invitation to join ${orgLabel}`,
+        body: `Hello ${data.fullName ?? 'teammate'}, you were invited to join ${orgLabel} as ${roleLabel}. Accept your invitation here: ${inviteUrl}`,
+        emailSubject: `[FoodRescue] Invitation to join ${orgLabel}`,
+        resourceType: 'membership',
+        resourceId: data.membershipId ?? null,
+      };
+    }
+
     default:
       return {
         title: 'FoodRescue activity update',
@@ -266,7 +293,44 @@ export async function runNotificationJob(
   const eventId =
     data.eventId ??
     data.outboxEventId ??
-    `${data.eventType}:${data.pickupTaskId ?? data.reservationId ?? data.listingId ?? 'global'}`;
+    `${data.eventType}:${data.pickupTaskId ?? data.reservationId ?? data.listingId ?? data.membershipId ?? 'global'}`;
+
+  const smtpFrom = options.smtpFrom ?? 'noreply@foodrescue.local';
+
+  if (
+    (data.eventType === OUTBOX_EVENT_TYPES.ORGANISATION_MEMBER_INVITED ||
+      data.eventType === 'organisation_member_invited') &&
+    data.email
+  ) {
+    const copy = buildNotificationCopy(data);
+    await transporter.sendMail({
+      from: smtpFrom,
+      to: data.email,
+      subject: copy.emailSubject,
+      text: copy.body,
+    });
+    if (data.userId && data.organisationId) {
+      const emailKey = resolveNotificationDedupeKey(data.userId, eventId, 'email');
+      await pool.query(
+        `INSERT INTO notifications (
+           user_id, organisation_id, channel, event_type, dedupe_key,
+           title, body, resource_type, resource_id, sent_at
+         ) VALUES ($1, $2, 'email', $3, $4, $5, $6, $7, $8, now())
+         ON CONFLICT (dedupe_key) DO NOTHING`,
+        [
+          data.userId,
+          data.organisationId,
+          data.eventType,
+          emailKey,
+          copy.emailSubject,
+          copy.body,
+          copy.resourceType,
+          copy.resourceId,
+        ],
+      );
+    }
+    return { inAppSent: 0, emailSent: 1, skippedInactive: false };
+  }
 
   const recipients = await findActiveRecipients(pool, data);
   if (recipients.length === 0) {
@@ -274,7 +338,6 @@ export async function runNotificationJob(
   }
 
   const copy = buildNotificationCopy(data);
-  const smtpFrom = options.smtpFrom ?? 'noreply@foodrescue.local';
   let inAppSent = 0;
   let emailSent = 0;
 

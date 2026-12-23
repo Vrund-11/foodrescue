@@ -181,12 +181,20 @@ export function AppShell({ children }: { children: ReactNode }) {
                       />
                       <select
                         id="org-switcher"
-                        value={session.activeOrganisationId}
-                        onChange={(e) => void switchOrg(e.target.value)}
+                        value={activeMembership?.id ?? session.activeOrganisationId}
+                        onChange={(e) => {
+                          const target = session.memberships.find((m) => m.id === e.target.value);
+                          if (target) {
+                            void switchOrg(target.organisationId, {
+                              membershipId: target.id,
+                              role: target.role,
+                            });
+                          }
+                        }}
                         className="min-h-[38px] max-w-[130px] truncate appearance-none rounded-lg border border-slate-300 bg-white pl-8 pr-7 text-xs font-semibold text-slate-800 hover:border-[#2563EB] sm:max-w-none"
                       >
                         {session.memberships.map((m) => (
-                          <option key={m.id} value={m.organisationId}>
+                          <option key={m.id} value={m.id}>
                             {m.organisationName} ({formatRole(m.role)})
                           </option>
                         ))}
@@ -198,10 +206,21 @@ export function AppShell({ children }: { children: ReactNode }) {
                     </div>
                   </div>
                 ) : activeMembership ? (
-                  <span className="hidden rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 md:inline-block">
+                  <Link
+                    to="/profile"
+                    className="hidden rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-[#2563EB] md:inline-block"
+                  >
                     {activeMembership.organisationName} · {formatRole(activeMembership.role)}
-                  </span>
+                  </Link>
                 ) : null}
+
+                <Link
+                  to="/profile"
+                  aria-label="Account profile"
+                  className="hidden min-h-[40px] items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 sm:inline-flex"
+                >
+                  Profile
+                </Link>
 
                 <Link
                   to="/notifications"

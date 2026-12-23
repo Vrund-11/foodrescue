@@ -4,6 +4,7 @@ import { eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../../app.js';
+import { registerDomainModules } from '../../core-modules.js';
 import { createDb, type DbClient } from '../../db/client.js';
 import { memberships, organisations, refreshSessions, users } from '../../db/schema/index.js';
 import {
@@ -146,6 +147,8 @@ describe('Auth, RBAC, and Core API', () => {
         const metaRes = await app.inject({ method: 'GET', url: '/api/v1/meta' });
         expect(metaRes.statusCode).toBe(200);
         expect(metaRes.json().safetyDisclaimer).toBe(FOOD_SAFETY_DISCLAIMER);
+        expect(metaRes.json().requireDeliveryProof).toBe(true);
+        expect(metaRes.json().uploadMaxBytes).toBe(5_242_880);
 
         const openApiRes = await app.inject({ method: 'GET', url: '/openapi.json' });
         expect(openApiRes.statusCode).toBe(200);
@@ -178,7 +181,14 @@ describe('Auth, RBAC, and Core API', () => {
         dbAvailable = true;
         db = conn.db;
         closeDbPool = () => conn.pool.end();
-        const built = await buildApp({ env, db, redis: null });
+        const built = await buildApp({
+          env,
+          db,
+          redis: null,
+          registerModules: async (v1, deps) => {
+            await registerDomainModules(v1, deps);
+          },
+        });
         app = built.app;
       } catch (err) {
         await conn.pool.end();
@@ -217,6 +227,7 @@ describe('Auth, RBAC, and Core API', () => {
       const regBody = registerRes.json();
       expect(regBody.user.email).toBe(uniqueEmail);
       expect(regBody.activeRole).toBe('donor');
+      expect(regBody.memberships.some((m: { role: string }) => m.role === 'org_admin')).toBe(true);
 
       // Duplicate register returns 409
       const dupRes = await app.inject({
@@ -432,7 +443,7 @@ describe('Auth, RBAC, and Core API', () => {
       expect(patchOrg.statusCode).toBe(200);
       expect(patchOrg.json().serviceRadiusKm).toBe(15);
 
-      // Platform admin can inspect Harvest Bistro
+      // platform_admin can inspect Harvest Bistro
       const platformLogin = await app.inject({
         method: 'POST',
         url: '/api/v1/auth/login',
@@ -452,7 +463,28 @@ describe('Auth, RBAC, and Core API', () => {
       expect(platformRead.statusCode).toBe(200);
       expect(platformRead.json().name).toBe('harvest-bistro');
 
-      // Invite a brand-new volunteer to HopeKitchen and accept
+      // org_admin can read org-scoped audit & exceptions; non-admin cannot
+      const orgAuditRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/audit',
+        headers: { cookie: adminCookies },
+      });
+      expect(orgAuditRes.statusCode).toBe(200);
+      expect(
+        orgAuditRes.json().data.every(
+          (e: { organisationId: string | null; payloadJson: Record<string, unknown> }) =>
+            e.organisationId === hopeOrgId || e.payloadJson?.recipientOrganisationId === hopeOrgId,
+        ),
+      ).toBe(true);
+
+      const volAuditDenied = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/audit',
+        headers: { cookie: volCookies },
+      });
+      expect(volAuditDenied.statusCode).toBe(403);
+
+      // Invite a brand-new volunteer to HopeKitchen, test PATCH member, and accept
       const inviteEmail = `new-vol-${Date.now()}@hopekitchen.example`;
       const inviteRes = await app.inject({
         method: 'POST',
@@ -515,6 +547,16 @@ describe('Auth, RBAC, and Core API', () => {
       });
       expect(acceptOk.statusCode).toBe(200);
       expect(acceptOk.json().activeRole).toBe('volunteer');
+
+      // org_admin can update member role via PATCH /organisations/:id/members/:membershipId
+      const patchRoleOk = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/organisations/${hopeOrgId}/members/${invited.membershipId}`,
+        headers: { cookie: adminCookies },
+        payload: { role: 'ngo_coordinator' },
+      });
+      expect(patchRoleOk.statusCode).toBe(200);
+      expect(patchRoleOk.json().role).toBe('ngo_coordinator');
 
       // Replay accept -> 409 INVITATION_ALREADY_ACCEPTED
       const acceptReplay = await app.inject({

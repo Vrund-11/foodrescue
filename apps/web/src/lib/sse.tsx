@@ -20,6 +20,10 @@ export function SseProvider({ children }: { children: ReactNode }) {
   const lastEventIdRef = useRef<string | null>(null);
 
   useEffect(() => {
+    lastEventIdRef.current = null;
+  }, [session?.activeOrganisationId, session?.user.id]);
+
+  useEffect(() => {
     if (!session) {
       setStatus('idle');
       lastEventIdRef.current = null;
@@ -46,13 +50,16 @@ export function SseProvider({ children }: { children: ReactNode }) {
       void queryClient.invalidateQueries({ queryKey: ['listings'] });
       void queryClient.invalidateQueries({ queryKey: ['listing'] });
       void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      void queryClient.invalidateQueries({ queryKey: ['reservations'] });
     };
 
     const invalidateTasks = (evt: Event) => {
       markLive(evt);
       void queryClient.invalidateQueries({ queryKey: ['pickup-tasks'] });
       void queryClient.invalidateQueries({ queryKey: ['pickup-task'] });
+      void queryClient.invalidateQueries({ queryKey: ['pickup-task-proofs'] });
       void queryClient.invalidateQueries({ queryKey: ['listings'] });
+      void queryClient.invalidateQueries({ queryKey: ['listing'] });
       void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     };
 
