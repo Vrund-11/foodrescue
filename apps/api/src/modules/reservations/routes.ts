@@ -37,12 +37,10 @@ const listingParamsSchema = z.object({
 });
 
 function isPgUniqueViolation(err: unknown): boolean {
-  return (
-    typeof err === 'object' &&
-    err !== null &&
-    'code' in err &&
-    (err as { code?: string }).code === '23505'
-  );
+  if (typeof err !== 'object' || err === null) return false;
+  if ('code' in err && (err as { code?: string }).code === '23505') return true;
+  if ('cause' in err) return isPgUniqueViolation((err as { cause?: unknown }).cause);
+  return false;
 }
 
 function formatReservation(r: typeof reservations.$inferSelect) {
