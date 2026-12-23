@@ -122,9 +122,11 @@ try {
       const idx = inserted + i;
       const id = detId(`listing:${idx}`);
       const status = statuses[Math.floor(rng() * statuses.length)] ?? 'published';
-      const offsetHours = Math.floor(rng() * 144) - 48;
-      const preparedAt = new Date(baseNow - (Math.floor(rng() * 12) + 1) * 3600_000);
-      const expiresAt = new Date(baseNow + (status === 'published' ? Math.abs(offsetHours) + 2 : offsetHours) * 3600_000);
+      const preparedAt = new Date(baseNow - (Math.floor(rng() * 12) + 24) * 3600_000);
+      const expiresAt =
+        status === 'expired'
+          ? new Date(preparedAt.getTime() + 6 * 3600_000)
+          : new Date(baseNow + (Math.floor(rng() * 72) + 4) * 3600_000);
       const pickupStartAt = new Date(preparedAt.getTime() + 1800_000);
       const pickupEndAt = new Date(expiresAt.getTime() - 1800_000);
       const storageCondition = storages[Math.floor(rng() * storages.length)] ?? 'chilled';
@@ -144,7 +146,7 @@ try {
         storageCondition,
         preparedAt,
         expiresAt,
-        pickupStartAt: pickupStartAt < pickupEndAt ? pickupStartAt : new Date(pickupEndAt.getTime() - 1800_000),
+        pickupStartAt,
         pickupEndAt,
         allergensJson: [...allergens],
         allergensNoneConfirmed: allergens.length === 0,
