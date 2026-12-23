@@ -9,6 +9,7 @@ export const options = {
   iterations: 20,
   thresholds: {
     http_req_duration: ['p(95)<500'],
+    checks: ['rate==1'],
   },
 };
 

@@ -121,7 +121,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<{
   await app.register(cookie);
 
   await app.register(rateLimit, {
-    max: 300,
+    max: env.RATE_LIMIT_MAX,
     timeWindow: '1 minute',
     ...(redis && redis.status === 'ready' ? { redis } : {}),
   });

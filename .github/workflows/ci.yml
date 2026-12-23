@@ -130,7 +130,7 @@ jobs:
           pnpm test:e2e || (echo "=== API LOG ===" && cat /tmp/api.log && echo "=== WORKER LOG ===" && cat /tmp/worker.log && echo "=== WEB LOG ===" && cat /tmp/web.log && exit 1)
           PERF_SEED_LISTINGS=5000 pnpm db:seed:perf
           pnpm db:explain
-          API_PORT=3001 PORT=3001 node apps/api/dist/server.js > /tmp/api-k6.log 2>&1 &
+          RATE_LIMIT_MAX=5000 API_PORT=3001 PORT=3001 node apps/api/dist/server.js > /tmp/api-k6.log 2>&1 &
           API_K6_PID=$!
           trap "kill $API_PID $WORKER_PID $WEB_PID $API_K6_PID 2>/dev/null || true" EXIT
           for i in $(seq 1 20); do
