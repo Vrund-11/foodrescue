@@ -1,0 +1,453 @@
+import type { PickupStatus } from '@foodrescue/contracts';
+import { cn } from '@foodrescue/ui';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Camera,
+  CheckCircle2,
+  MapPin,
+  Navigation,
+  Phone,
+  Upload,
+} from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { Link, useParams } from 'react-router-dom';
+import { ApiErrorBanner } from '../components/ApiErrorBanner.js';
+import { ExpiryBadge } from '../components/ExpiryBadge.js';
+import { SafetyDisclaimerBanner } from '../components/SafetyDisclaimerBanner.js';
+import { api, generateIdempotencyKey } from '../lib/api.js';
+import { useAuth } from '../lib/auth.js';
+import { buildOsmDirectionsUrl, formatPickupStatus, sha256Hex } from '../lib/format.js';
+
+const STEPPER_STEPS: { status: PickupStatus; label: string }[] = [
+  { status: 'assigned', label: 'Assigned' },
+  { status: 'accepted', label: 'Accepted' },
+  { status: 'arrived', label: 'Arrived' },
+  { status: 'collected', label: 'Collected' },
+  { status: 'delivered', label: 'Delivered' },
+];
+
+export default function PickupDetailPage() {
+  const { taskId } = useParams<{ taskId: string }>();
+  const { session } = useAuth();
+  const queryClient = useQueryClient();
+
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [proofUploaded, setProofUploaded] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const proofIdempRef = useRef<string>(generateIdempotencyKey());
+
+  const [failModalOpen, setFailModalOpen] = useState(false);
+  const [failReason, setFailReason] = useState('');
+
+  const tasksQuery = useQuery({
+    queryKey: ['pickup-tasks', session?.activeOrganisationId],
+    queryFn: () => api.listVolunteerPickupTasks(),
+    enabled: Boolean(session),
+  });
+
+  const task = tasksQuery.data?.data.find((t) => t.id === taskId);
+
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ['pickup-tasks'] });
+    void queryClient.invalidateQueries({ queryKey: ['listings'] });
+  };
+
+  const acceptMutation = useMutation({
+    mutationFn: () => api.acceptPickupTask(taskId!, task!.version, generateIdempotencyKey()),
+    onSuccess: invalidate,
+  });
+
+  const rejectMutation = useMutation({
+    mutationFn: () => api.rejectPickupTask(taskId!, generateIdempotencyKey()),
+    onSuccess: invalidate,
+  });
+
+  const arriveMutation = useMutation({
+    mutationFn: () => api.arrivePickupTask(taskId!, generateIdempotencyKey()),
+    onSuccess: invalidate,
+  });
+
+  const collectMutation = useMutation({
+    mutationFn: () => api.collectPickupTask(taskId!, generateIdempotencyKey()),
+    onSuccess: invalidate,
+  });
+
+  const deliverMutation = useMutation({
+    mutationFn: () => api.deliverPickupTask(taskId!, generateIdempotencyKey()),
+    onSuccess: invalidate,
+  });
+
+  const failMutation = useMutation({
+    mutationFn: () => api.failPickupTask(taskId!, failReason.trim(), generateIdempotencyKey()),
+    onSuccess: () => {
+      setFailModalOpen(false);
+      setFailReason('');
+      invalidate();
+    },
+  });
+
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadError(null);
+    setProofUploaded(false);
+    proofIdempRef.current = generateIdempotencyKey();
+    setSelectedFile(file);
+    setPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return URL.createObjectURL(file);
+    });
+  };
+
+  const handleUploadProof = async () => {
+    if (!selectedFile || !taskId) return;
+    setUploadError(null);
+    if (selectedFile.size > 5 * 1024 * 1024) {
+      setUploadError('Photo exceeds 5 MB limit.');
+      return;
+    }
+
+    const mimeType =
+      selectedFile.type === 'image/png' ||
+      selectedFile.type === 'image/webp' ||
+      selectedFile.type === 'application/pdf'
+        ? selectedFile.type
+        : 'image/jpeg';
+
+    setUploading(true);
+    try {
+      const checksumSha256 = await sha256Hex(selectedFile);
+      const presigned = await api.presignProof(
+        taskId,
+        {
+          type: 'delivery_photo',
+          mimeType,
+          byteSize: selectedFile.size,
+          checksumSha256,
+        },
+        proofIdempRef.current,
+      );
+
+      const putRes = await fetch(presigned.uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': mimeType,
+          ...(presigned.headers ?? {}),
+        },
+        body: selectedFile,
+      });
+
+      if (!putRes.ok) {
+        throw new Error(`Storage upload returned ${putRes.status}`);
+      }
+
+      await api.confirmProof(
+        taskId,
+        presigned.proof.id,
+        checksumSha256,
+        generateIdempotencyKey(),
+      );
+      setProofUploaded(true);
+    } catch (err) {
+      setUploadError(
+        err instanceof Error
+          ? `${err.message} — tap Retry Upload (same idempotency key preserved).`
+          : 'Upload failed — tap Retry Upload.',
+      );
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  if (tasksQuery.isLoading) {
+    return <div className="mx-auto h-96 max-w-md animate-pulse rounded-xl bg-white" />;
+  }
+
+  if (!task) {
+    return (
+      <div className="mx-auto max-w-md space-y-4">
+        <Link to="/pickups" className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#2563EB]">
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          <span>Back to pickup queue</span>
+        </Link>
+        <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-700">
+          Pickup task not found or already reassigned.
+        </div>
+      </div>
+    );
+  }
+
+  const currentIdx = STEPPER_STEPS.findIndex((s) => s.status === task.status);
+  const activeErr =
+    acceptMutation.error ??
+    rejectMutation.error ??
+    arriveMutation.error ??
+    collectMutation.error ??
+    deliverMutation.error ??
+    failMutation.error;
+
+  const lat = task.latitude ?? task.listing?.latitude ?? 12.9784;
+  const lng = task.longitude ?? task.listing?.longitude ?? 77.6408;
+
+  return (
+    <div className="mx-auto max-w-md space-y-5 pb-12">
+      <div className="flex items-center justify-between gap-2">
+        <Link
+          to="/pickups"
+          className="inline-flex min-h-[44px] items-center gap-1.5 text-sm font-semibold text-[#2563EB]"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          <span>Queue</span>
+        </Link>
+        <span className="rounded-md bg-[#EFF6FF] px-3 py-1 text-xs font-bold text-[#1E40AF]">
+          {formatPickupStatus(task.status)}
+        </span>
+      </div>
+
+      {/* Mobile Progress Stepper */}
+      <nav aria-label="Pickup workflow progress" className="rounded-xl border border-[#BFDBFE] bg-white p-4">
+        <ol className="grid grid-cols-5 gap-1">
+          {STEPPER_STEPS.map((step, idx) => {
+            const done = currentIdx >= idx;
+            return (
+              <li key={step.status} className="flex flex-col items-center text-center">
+                <span
+                  className={cn(
+                    'flex h-7 w-7 items-center justify-center rounded-full text-xs font-bold',
+                    done ? 'bg-[#2563EB] text-white' : 'bg-slate-200 text-slate-600',
+                  )}
+                >
+                  {idx + 1}
+                </span>
+                <span className="mt-1 text-[10px] font-semibold text-slate-700">{step.label}</span>
+              </li>
+            );
+          })}
+        </ol>
+      </nav>
+
+      {task.status === 'assigned' ? (
+        <div className="flex items-center justify-between rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-950">
+          <span>Offer accept deadline</span>
+          <ExpiryBadge expiresAt={task.acceptDeadlineAt} compact />
+        </div>
+      ) : null}
+
+      {activeErr ? <ApiErrorBanner error={activeErr} onRetry={invalidate} /> : null}
+
+      <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+        <h1 className="text-xl font-bold text-slate-950">
+          {task.listing?.title ?? `Pickup Task #${task.id.slice(0, 8)}`}
+        </h1>
+
+        <div className="space-y-2 text-sm text-slate-700">
+          <div className="flex items-start gap-2">
+            <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[#2563EB]" aria-hidden="true" />
+            <span>{task.exactAddress ?? task.listing?.exactAddress ?? 'Donor pickup dock'}</span>
+          </div>
+          {task.pickupInstructions ?? task.listing?.pickupInstructions ? (
+            <p className="rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
+              {task.pickupInstructions ?? task.listing?.pickupInstructions}
+            </p>
+          ) : null}
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 pt-2">
+          <a
+            href={buildOsmDirectionsUrl(lat, lng)}
+            target="_blank"
+            rel="noreferrer"
+            className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-lg border-2 border-[#2563EB] bg-white px-3 py-2 text-xs font-bold text-[#2563EB]"
+          >
+            <Navigation className="h-4 w-4" aria-hidden="true" />
+            <span>OSM Directions</span>
+          </a>
+
+          {task.donorContact?.phone ? (
+            <a
+              href={`tel:${task.donorContact.phone}`}
+              className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-900"
+            >
+              <Phone className="h-4 w-4 text-[#2563EB]" aria-hidden="true" />
+              <span>Call Donor</span>
+            </a>
+          ) : (
+            <div className="flex min-h-[48px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-500">
+              Phone unavailable
+            </div>
+          )}
+        </div>
+      </section>
+
+      <SafetyDisclaimerBanner compact />
+
+      {/* Mobile-first >=48px step actions */}
+      <section className="space-y-3">
+        {task.status === 'assigned' ? (
+          <>
+            <button
+              type="button"
+              disabled={acceptMutation.isPending}
+              onClick={() => acceptMutation.mutate()}
+              className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-[#EA580C] px-5 py-3 text-base font-bold text-black shadow-sm"
+            >
+              <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
+              <span>{acceptMutation.isPending ? 'Accepting...' : 'Accept Pickup'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={rejectMutation.isPending}
+              onClick={() => rejectMutation.mutate()}
+              className="flex min-h-[48px] w-full items-center justify-center rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-bold text-slate-800"
+            >
+              Decline Offer
+            </button>
+          </>
+        ) : null}
+
+        {task.status === 'accepted' ? (
+          <button
+            type="button"
+            disabled={arriveMutation.isPending}
+            onClick={() => arriveMutation.mutate()}
+            className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-[#EA580C] px-5 py-3 text-base font-bold text-black shadow-sm"
+          >
+            <span>{arriveMutation.isPending ? 'Updating...' : "I've Arrived at Pickup"}</span>
+          </button>
+        ) : null}
+
+        {task.status === 'arrived' ? (
+          <button
+            type="button"
+            disabled={collectMutation.isPending}
+            onClick={() => collectMutation.mutate()}
+            className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-[#EA580C] px-5 py-3 text-base font-bold text-black shadow-sm"
+          >
+            <span>
+              {collectMutation.isPending ? 'Confirming...' : 'Inspect & Mark Collected'}
+            </span>
+          </button>
+        ) : null}
+
+        {task.status === 'collected' ? (
+          <div className="space-y-4 rounded-xl border border-[#BFDBFE] bg-white p-5">
+            <h2 className="text-sm font-bold text-slate-950">Handoff Proof Upload</h2>
+            <p className="text-xs text-slate-600">
+              Capture a delivery handoff photo before completing delivery.
+            </p>
+
+            <label className="flex min-h-[52px] cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-dashed border-[#2563EB] bg-[#EFF6FF] px-4 py-3 text-sm font-bold text-[#1E40AF]">
+              <Camera className="h-5 w-5" aria-hidden="true" />
+              <span>{selectedFile ? 'Retake Proof Photo' : 'Capture Handoff Photo'}</span>
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                capture="environment"
+                aria-label="Capture or upload handoff proof photo"
+                onChange={handleFileChange}
+                className="sr-only"
+              />
+            </label>
+
+            {previewUrl ? (
+              <img
+                src={previewUrl}
+                alt="Selected handoff proof preview"
+                className="h-44 w-full rounded-lg border border-slate-200 object-cover"
+              />
+            ) : null}
+
+            {uploadError ? (
+              <div role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-900">
+                {uploadError}
+              </div>
+            ) : null}
+
+            {selectedFile && !proofUploaded ? (
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => void handleUploadProof()}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#2563EB] px-4 py-3 text-sm font-bold text-white"
+              >
+                <Upload className="h-4 w-4" aria-hidden="true" />
+                <span>{uploading ? 'Uploading & verifying...' : 'Upload & Confirm Proof'}</span>
+              </button>
+            ) : null}
+
+            {proofUploaded ? (
+              <div className="flex items-center gap-2 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-xs font-semibold text-emerald-900">
+                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                <span>Proof confirmed and checksum verified.</span>
+              </div>
+            ) : null}
+
+            <button
+              type="button"
+              disabled={!proofUploaded || deliverMutation.isPending}
+              onClick={() => deliverMutation.mutate()}
+              className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-[#EA580C] px-5 py-3 text-base font-bold text-black disabled:opacity-50"
+            >
+              <span>{deliverMutation.isPending ? 'Completing...' : 'Mark Delivered'}</span>
+            </button>
+          </div>
+        ) : null}
+
+        {['assigned', 'accepted', 'arrived', 'collected'].includes(task.status) ? (
+          <button
+            type="button"
+            onClick={() => setFailModalOpen(true)}
+            className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-red-300 bg-white px-4 py-2.5 text-sm font-bold text-red-700"
+          >
+            <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+            <span>Report Issue / Fail</span>
+          </button>
+        ) : null}
+      </section>
+
+      {failModalOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="task-fail-title">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+            <h2 id="task-fail-title" className="text-lg font-bold text-slate-950">
+              Report Pickup Issue
+            </h2>
+            <textarea
+              rows={3}
+              value={failReason}
+              onChange={(e) => setFailReason(e.target.value)}
+              placeholder="Explain why pickup or delivery cannot proceed"
+              className="mt-3 w-full rounded-lg border border-slate-300 p-3 text-sm"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setFailModalOpen(false)}
+                className="min-h-[44px] rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={failReason.trim().length < 3 || failMutation.isPending}
+                onClick={() => failMutation.mutate()}
+                className="min-h-[44px] rounded-lg bg-[#DC2626] px-4 py-2 text-xs font-bold text-white disabled:opacity-50"
+              >
+                Submit Failure
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
