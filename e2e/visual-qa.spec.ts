@@ -220,10 +220,12 @@ async function mockFoodRescueApi(
         body: JSON.stringify({
           id: orgId,
           name: 'HopeKitchen NGO',
+          publicDisplayName: 'HopeKitchen NGO',
           type: 'ngo',
           status: 'active',
           strictCapacity: true,
           serviceRadiusKm: 12,
+          maxConcurrentTasks: 10,
         }),
       });
     }

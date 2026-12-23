@@ -81,7 +81,7 @@ test.describe('FoodRescue Live Full-Stack E2E Workflow', () => {
       await ngo.page.getByLabel(/does not assure food safety/i).check();
       await ngo.page.getByRole('button', { name: 'Reserve Listing' }).click();
       await expect(ngo.page.getByText(/Status: Reserved/i)).toBeVisible();
-      await expect(ngo.page.getByText('100 Feet Road, Gate 2 Dock, Indiranagar')).toBeVisible();
+      await expect(ngo.page.getByText('100 Feet Road, Gate 2 Dock, Indiranagar').first()).toBeVisible();
 
       await ngo.page.getByRole('button', { name: 'Assign Volunteer' }).click();
       await ngo.page.selectOption('#vol-select', '22222222-2222-4222-8222-222222222203');

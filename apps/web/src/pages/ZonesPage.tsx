@@ -48,9 +48,9 @@ export default function ZonesPage() {
 
   useEffect(() => {
     if (!orgQuery.data) return;
-    setPublicDisplayName(orgQuery.data.publicDisplayName ?? orgQuery.data.name);
-    setOrgRadiusKm(orgQuery.data.serviceRadiusKm);
-    setMaxConcurrentTasks(orgQuery.data.maxConcurrentTasks);
+    setPublicDisplayName(orgQuery.data.publicDisplayName ?? orgQuery.data.name ?? '');
+    setOrgRadiusKm(orgQuery.data.serviceRadiusKm ?? 12);
+    setMaxConcurrentTasks(orgQuery.data.maxConcurrentTasks ?? 10);
   }, [orgQuery.data]);
 
   const createZoneMutation = useMutation({
