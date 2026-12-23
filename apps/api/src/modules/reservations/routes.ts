@@ -77,7 +77,7 @@ export async function registerReservationRoutes(
       schema: {
         tags: ['reservations'],
         params: listingParamsSchema,
-        body: reserveListingSchema.optional(),
+        body: reserveListingSchema.nullable().optional(),
         response: {
           201: z.object({
             reservation: reservationDtoSchema,

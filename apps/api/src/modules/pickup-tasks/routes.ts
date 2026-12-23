@@ -1004,7 +1004,7 @@ export async function registerPickupTaskRoutes(
       schema: {
         tags: ['pickup-tasks'],
         params: taskParamsSchema,
-        body: rejectBodySchema.optional(),
+        body: rejectBodySchema.nullable().optional(),
         response: {
           200: z.object({ task: pickupTaskDtoSchema }),
           400: errorEnvelopeSchema,
@@ -1433,7 +1433,7 @@ export async function registerPickupTaskRoutes(
       schema: {
         tags: ['pickup-tasks'],
         params: taskParamsSchema,
-        body: handoffConfirmBodySchema.optional(),
+        body: handoffConfirmBodySchema.nullable().optional(),
         response: {
           200: z.object({ task: pickupTaskDtoSchema }),
           400: errorEnvelopeSchema,
@@ -1925,7 +1925,7 @@ export async function registerPickupTaskRoutes(
         schema: {
           tags: ['pickup-tasks', 'proofs'],
           params: taskProofParamsSchema,
-          body: confirmProofSchema.optional(),
+          body: confirmProofSchema.nullable().optional(),
           response: {
             200: z.object({ proof: proofDtoSchema }),
             400: errorEnvelopeSchema,

@@ -301,6 +301,8 @@ describe('Concurrency & Race Condition Suite (PG16 FOR UPDATE & Partial Unique I
     await db
       .update(foodListings)
       .set({
+        preparedAt: new Date(now - 120 * 60_000),
+        pickupStartAt: new Date(now - 60 * 60_000),
         expiresAt: new Date(now - 5_000),
         pickupEndAt: new Date(now - 10_000),
       })
@@ -572,7 +574,12 @@ describe('Concurrency & Race Condition Suite (PG16 FOR UPDATE & Partial Unique I
     });
     await db
       .update(foodListings)
-      .set({ expiresAt: new Date(Date.now() - 10_000), pickupEndAt: new Date(Date.now() - 15_000) })
+      .set({
+        preparedAt: new Date(Date.now() - 120 * 60_000),
+        pickupStartAt: new Date(Date.now() - 60 * 60_000),
+        expiresAt: new Date(Date.now() - 10_000),
+        pickupEndAt: new Date(Date.now() - 15_000),
+      })
       .where(eq(foodListings.id, listingId));
 
     const cancelExpired = await app.inject({
