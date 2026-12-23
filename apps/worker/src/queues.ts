@@ -112,7 +112,7 @@ export function createBullQueuesAndWorkers(params: {
     ),
     new Worker(
       'cleanup',
-      async () => runCleanupSweep(pool, { logger }),
+      async () => runCleanupSweep(pool, { logger, s3Env: env }),
       { connection, concurrency: 1 },
     ),
   ];

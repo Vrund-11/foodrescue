@@ -6,6 +6,7 @@ import {
   membershipRoleSchema,
   membershipStatusSchema,
   organisationDtoSchema,
+  updateOrgSchema,
   uuidSchema,
   zoneDtoSchema,
 } from '@foodrescue/contracts';
@@ -16,8 +17,15 @@ import { z } from 'zod';
 import type { DbClient } from '../../db/client.js';
 import { memberships, organisations, users, zones } from '../../db/schema/index.js';
 import { AppError } from '../../errors.js';
-import { createAuthGuards, hashPassword } from '../../plugins/auth.js';
+import {
+  createAuthGuards,
+  generateInviteToken,
+  hashInviteToken,
+  hashPassword,
+} from '../../plugins/auth.js';
 import { generateInvitePlaceholderSecret } from '../auth/routes.js';
+
+const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 const orgParamsSchema = z.object({
   organisationId: uuidSchema,
@@ -31,6 +39,28 @@ const memberListItemSchema = z.object({
   role: membershipRoleSchema,
   status: membershipStatusSchema,
 });
+
+const inviteResponseSchema = memberListItemSchema.extend({
+  inviteToken: z.string().optional(),
+});
+
+function formatOrganisation(org: typeof organisations.$inferSelect) {
+  return {
+    id: org.id,
+    name: org.name,
+    type: org.type,
+    status: org.status,
+    serviceRadiusKm: Number(org.serviceRadiusKm),
+    acceptedCategories: org.acceptedCategories,
+    preferredCategories: org.preferredCategories,
+    supportedStorage: org.supportedStorage,
+    timezone: org.timezone,
+    publicDisplayName: org.publicDisplayName,
+    strictCapacity: org.strictCapacity,
+    maxConcurrentTasks: org.maxConcurrentTasks,
+    createdAt: org.createdAt.toISOString(),
+  };
+}
 
 export async function registerOrganisationRoutes(
   app: FastifyInstance,
@@ -65,21 +95,64 @@ export async function registerOrganisationRoutes(
         throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Organisation not found.');
       }
 
-      return reply.status(200).send({
-        id: org.id,
-        name: org.name,
-        type: org.type,
-        status: org.status,
-        serviceRadiusKm: Number(org.serviceRadiusKm),
-        acceptedCategories: org.acceptedCategories,
-        preferredCategories: org.preferredCategories,
-        supportedStorage: org.supportedStorage,
-        timezone: org.timezone,
-        publicDisplayName: org.publicDisplayName,
-        strictCapacity: org.strictCapacity,
-        maxConcurrentTasks: org.maxConcurrentTasks,
-        createdAt: org.createdAt.toISOString(),
-      });
+      return reply.status(200).send(formatOrganisation(org));
+    },
+  );
+
+  typedApp.patch(
+    '/organisations/:organisationId',
+    {
+      preHandler: [
+        authenticate,
+        requireOrgScope('organisationId'),
+        requireRole('org_admin', 'platform_admin'),
+      ],
+      schema: {
+        tags: ['organisations'],
+        params: orgParamsSchema,
+        body: updateOrgSchema,
+        response: {
+          200: organisationDtoSchema,
+          403: errorEnvelopeSchema,
+          404: errorEnvelopeSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const { organisationId } = request.params;
+      const body = request.body;
+      const patch: Partial<typeof organisations.$inferInsert> = {
+        updatedAt: new Date(),
+      };
+      if (body.name !== undefined) patch.name = body.name;
+      if (body.serviceRadiusKm !== undefined) {
+        patch.serviceRadiusKm = body.serviceRadiusKm.toFixed(2);
+      }
+      if (body.acceptedCategories !== undefined) patch.acceptedCategories = body.acceptedCategories;
+      if (body.preferredCategories !== undefined) patch.preferredCategories = body.preferredCategories;
+      if (body.supportedStorage !== undefined) patch.supportedStorage = body.supportedStorage;
+      if (body.operatingHoursJson !== undefined) patch.operatingHoursJson = body.operatingHoursJson;
+      if (body.timezone !== undefined) patch.timezone = body.timezone;
+      if (body.publicDisplayName !== undefined) patch.publicDisplayName = body.publicDisplayName;
+      if (body.contactPhone !== undefined) patch.contactPhone = body.contactPhone;
+      if (body.contactEmail !== undefined) patch.contactEmail = body.contactEmail;
+      if (body.baseLatitude !== undefined) patch.baseLatitude = body.baseLatitude;
+      if (body.baseLongitude !== undefined) patch.baseLongitude = body.baseLongitude;
+      if (body.addressLine !== undefined) patch.addressLine = body.addressLine;
+      if (body.strictCapacity !== undefined) patch.strictCapacity = body.strictCapacity;
+      if (body.maxConcurrentTasks !== undefined) patch.maxConcurrentTasks = body.maxConcurrentTasks;
+
+      const [updated] = await db
+        .update(organisations)
+        .set(patch)
+        .where(and(eq(organisations.id, organisationId), isNull(organisations.deletedAt)))
+        .returning();
+
+      if (!updated) {
+        throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Organisation not found.');
+      }
+
+      return reply.status(200).send(formatOrganisation(updated));
     },
   );
 
@@ -89,7 +162,7 @@ export async function registerOrganisationRoutes(
       preHandler: [
         authenticate,
         requireOrgScope('organisationId'),
-        requireRole('org_admin', 'platform_admin'),
+        requireRole('org_admin', 'platform_admin', 'ngo_coordinator', 'community_kitchen'),
       ],
       schema: {
         tags: ['organisations'],
@@ -103,6 +176,10 @@ export async function registerOrganisationRoutes(
     },
     async (request, reply) => {
       const { organisationId } = request.params;
+      const role = request.auth!.activeRole;
+      const coordinatorVolunteerOnly =
+        role === 'ngo_coordinator' || role === 'community_kitchen';
+
       const rows = await db
         .select({
           membershipId: memberships.id,
@@ -119,6 +196,9 @@ export async function registerOrganisationRoutes(
             eq(memberships.organisationId, organisationId),
             isNull(memberships.deletedAt),
             isNull(users.deletedAt),
+            ...(coordinatorVolunteerOnly
+              ? [eq(memberships.role, 'volunteer'), eq(memberships.status, 'active')]
+              : []),
           ),
         );
 
@@ -139,7 +219,7 @@ export async function registerOrganisationRoutes(
         params: orgParamsSchema,
         body: inviteMemberSchema,
         response: {
-          201: memberListItemSchema,
+          201: inviteResponseSchema,
           403: errorEnvelopeSchema,
           404: errorEnvelopeSchema,
           409: errorEnvelopeSchema,
@@ -168,6 +248,9 @@ export async function registerOrganisationRoutes(
       }
 
       const placeholderPassword = await hashPassword(generateInvitePlaceholderSecret());
+      const inviteToken = generateInviteToken();
+      const inviteTokenHash = hashInviteToken(inviteToken, env.JWT_REFRESH_SECRET);
+      const inviteTokenExpiresAt = new Date(Date.now() + INVITE_TTL_MS);
 
       const created = await db.transaction(async (tx) => {
         let [user] = await tx
@@ -221,6 +304,8 @@ export async function registerOrganisationRoutes(
             userId: user.id,
             role,
             status: 'invited',
+            inviteTokenHash,
+            inviteTokenExpiresAt,
           })
           .returning();
 
@@ -238,6 +323,7 @@ export async function registerOrganisationRoutes(
         fullName: created.user.fullName,
         role: created.membership.role,
         status: created.membership.status,
+        ...(env.NODE_ENV !== 'production' ? { inviteToken } : {}),
       });
     },
   );

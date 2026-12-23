@@ -1,19 +1,33 @@
-import type { Allergen, FoodUnit, ListingStatus, StorageCondition } from '@foodrescue/contracts';
+import {
+  EARTH_RADIUS_KM,
+  MATCH_FORMULA_VERSION,
+  MATCH_WEIGHTS,
+  MAX_MATCH_RADIUS_KM,
+  clamp01,
+  computeWeightedMatchScores,
+  getZonedWeekdayAndMinutes,
+  haversineKm,
+  parseHhMmToMinutes,
+  round4,
+  sortByMatchTieBreaker,
+  type Allergen,
+  type FoodUnit,
+  type ListingStatus,
+  type StorageCondition,
+} from '@foodrescue/contracts';
 import type { Logger } from 'pino';
 import { withTransaction, type PoolLike } from '../types.js';
 
-export const FORMULA_VERSION = 'v1.0.0' as const;
-export const MAX_MATCH_RADIUS_KM = 25;
+export const FORMULA_VERSION = MATCH_FORMULA_VERSION;
 export const DEFAULT_MIN_PICKUP_BUFFER_MIN = 30;
-export const EARTH_RADIUS_KM = 6371;
-
-export const MATCH_WEIGHTS = {
-  distance: 0.3,
-  expiryUrgency: 0.25,
-  capacity: 0.2,
-  category: 0.15,
-  workload: 0.1,
-} as const;
+export {
+  EARTH_RADIUS_KM,
+  MATCH_WEIGHTS,
+  MAX_MATCH_RADIUS_KM,
+  clamp01,
+  haversineKm,
+  round4,
+};
 
 export interface MatchListingInput {
   id: string;
@@ -126,26 +140,6 @@ export interface VolunteerCandidateInput {
   preferredPair?: boolean;
 }
 
-export function round4(value: number): number {
-  return Math.round(value * 10_000) / 10_000;
-}
-
-export function clamp01(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(1, value));
-}
-
-export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return EARTH_RADIUS_KM * c;
-}
-
 function isSafetyDeclarationComplete(
   decl: MatchSafetyDeclarationInput | null,
   now: Date,
@@ -162,49 +156,6 @@ function isSafetyDeclarationComplete(
   return decl.allergens.length > 0 || decl.allergensNoneConfirmed;
 }
 
-function parseHhMmToMinutes(timeStr: string): number | null {
-  const match = /^(\d{2}):(\d{2})(?::\d{2})?$/.exec(timeStr.trim());
-  if (!match) return null;
-  const hh = Number(match[1]);
-  const mm = Number(match[2]);
-  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
-  return hh * 60 + mm;
-}
-
-function getLocalWeekdayAndMinutes(date: Date, timeZone: string): { weekday: number; minutes: number } {
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      weekday: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).formatToParts(date);
-
-    const weekdayMap: Record<string, number> = {
-      Sun: 0,
-      Mon: 1,
-      Tue: 2,
-      Wed: 3,
-      Thu: 4,
-      Fri: 5,
-      Sat: 6,
-    };
-    const wdStr = parts.find((p) => p.type === 'weekday')?.value ?? 'Sun';
-    const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0') % 24;
-    const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
-    return {
-      weekday: weekdayMap[wdStr] ?? date.getUTCDay(),
-      minutes: hour * 60 + minute,
-    };
-  } catch {
-    return {
-      weekday: date.getUTCDay(),
-      minutes: date.getUTCHours() * 60 + date.getUTCMinutes(),
-    };
-  }
-}
-
 function hasOperatingWindowOverlap(
   listing: MatchListingInput,
   operatingHoursJson: Record<string, unknown> | undefined,
@@ -215,8 +166,8 @@ function hasOperatingWindowOverlap(
     return listing.pickupEndAt.getTime() - listing.pickupStartAt.getTime() >= minBufferMin * 60_000;
   }
 
-  const localStart = getLocalWeekdayAndMinutes(listing.pickupStartAt, timezone);
-  const localEnd = getLocalWeekdayAndMinutes(listing.pickupEndAt, timezone);
+  const localStart = getZonedWeekdayAndMinutes(listing.pickupStartAt, timezone);
+  const localEnd = getZonedWeekdayAndMinutes(listing.pickupEndAt, timezone);
   const dayNames = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
   const dayKey = dayNames[localStart.weekday] ?? String(localStart.weekday);
   const dayEntry =
@@ -368,33 +319,25 @@ export function scoreRecipientMatches(params: {
       notes.push('tight_travel_margin');
     }
 
-    const distanceRaw = round4(clamp01(1 - distanceKm / maxRadiusKm));
-    const expiryRaw = round4(clamp01(1 - minutesLeft / 360));
+    const distanceRaw = 1 - distanceKm / maxRadiusKm;
+    const expiryRaw = 1 - minutesLeft / 360;
     const capacityRaw =
-      remainingCapacity !== null
-        ? round4(clamp01(remainingCapacity / listing.quantity))
-        : 0.5;
+      remainingCapacity !== null ? remainingCapacity / listing.quantity : 0.5;
     if (remainingCapacity === null) {
       notes.push('unit_capacity_untracked');
     }
 
     const categoryRaw = isPreferredCat ? 1.0 : 0.6;
     const maxTasks = Math.max(1, org.maxConcurrentTasks);
-    const workloadRaw = round4(clamp01(1 - org.activeOpenTasks / maxTasks));
+    const workloadRaw = 1 - org.activeOpenTasks / maxTasks;
 
-    const distanceWeighted = round4(distanceRaw * MATCH_WEIGHTS.distance);
-    const expiryWeighted = round4(expiryRaw * MATCH_WEIGHTS.expiryUrgency);
-    const capacityWeighted = round4(capacityRaw * MATCH_WEIGHTS.capacity);
-    const categoryWeighted = round4(categoryRaw * MATCH_WEIGHTS.category);
-    const workloadWeighted = round4(workloadRaw * MATCH_WEIGHTS.workload);
-
-    const totalScore = round4(
-      distanceRaw * MATCH_WEIGHTS.distance +
-        expiryRaw * MATCH_WEIGHTS.expiryUrgency +
-        capacityRaw * MATCH_WEIGHTS.capacity +
-        categoryRaw * MATCH_WEIGHTS.category +
-        workloadRaw * MATCH_WEIGHTS.workload,
-    );
+    const { scores, totalScore } = computeWeightedMatchScores({
+      distance: distanceRaw,
+      expiryUrgency: expiryRaw,
+      capacity: capacityRaw,
+      category: categoryRaw,
+      workload: workloadRaw,
+    });
 
     const preferredPair = org.preferredPair === true;
 
@@ -436,17 +379,7 @@ export function scoreRecipientMatches(params: {
           active_open_tasks: org.activeOpenTasks,
           max_concurrent_tasks: maxTasks,
         },
-        scores: {
-          distance: { raw: distanceRaw, weight: MATCH_WEIGHTS.distance, weighted: distanceWeighted },
-          expiry_urgency: {
-            raw: expiryRaw,
-            weight: MATCH_WEIGHTS.expiryUrgency,
-            weighted: expiryWeighted,
-          },
-          capacity: { raw: capacityRaw, weight: MATCH_WEIGHTS.capacity, weighted: capacityWeighted },
-          category: { raw: categoryRaw, weight: MATCH_WEIGHTS.category, weighted: categoryWeighted },
-          workload: { raw: workloadRaw, weight: MATCH_WEIGHTS.workload, weighted: workloadWeighted },
-        },
+        scores,
         total_score: totalScore,
         tie_breaker: {
           preferred_pair: preferredPair,
@@ -457,17 +390,12 @@ export function scoreRecipientMatches(params: {
     });
   }
 
-  scored.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    if (a.preferredPair !== b.preferredPair) return a.preferredPair ? -1 : 1;
-    if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm;
-    return a.targetId.localeCompare(b.targetId);
-  });
-
-  const top = scored.slice(0, limit).map((item, idx) => ({
-    ...item,
-    rank: idx + 1,
-  }));
+  const top = sortByMatchTieBreaker(scored)
+    .slice(0, limit)
+    .map((item, idx) => ({
+      ...item,
+      rank: idx + 1,
+    }));
 
   return { recommendations: top, disqualified };
 }
@@ -509,8 +437,8 @@ export function scoreVolunteerMatches(params: {
       continue;
     }
 
-    const pickupLocal = getLocalWeekdayAndMinutes(listing.pickupStartAt, vol.orgTimezone);
-    const pickupEndLocal = getLocalWeekdayAndMinutes(listing.pickupEndAt, vol.orgTimezone);
+    const pickupLocal = getZonedWeekdayAndMinutes(listing.pickupStartAt, vol.orgTimezone);
+    const pickupEndLocal = getZonedWeekdayAndMinutes(listing.pickupEndAt, vol.orgTimezone);
     const matchingSlot = vol.availableSlots.find((slot) => {
       if (slot.weekday !== pickupLocal.weekday) return false;
       const startMin = parseHhMmToMinutes(slot.startTime);
@@ -546,19 +474,17 @@ export function scoreVolunteerMatches(params: {
     }
 
     const minutesLeft = (listing.expiresAt.getTime() - now.getTime()) / 60_000;
-    const distanceRaw = round4(clamp01(1 - distanceKm / Math.max(1, maxRadiusKm)));
-    const expiryRaw = round4(clamp01(1 - minutesLeft / 360));
-    const capacityRaw = 0.5;
-    const categoryRaw = 1.0;
-    const workloadRaw = round4(clamp01(1 - vol.activeOpenTasks / Math.max(1, vol.maxConcurrentTasks)));
+    const distanceRaw = 1 - distanceKm / Math.max(1, maxRadiusKm);
+    const expiryRaw = 1 - minutesLeft / 360;
+    const workloadRaw = 1 - vol.activeOpenTasks / Math.max(1, vol.maxConcurrentTasks);
 
-    const totalScore = round4(
-      distanceRaw * MATCH_WEIGHTS.distance +
-        expiryRaw * MATCH_WEIGHTS.expiryUrgency +
-        capacityRaw * MATCH_WEIGHTS.capacity +
-        categoryRaw * MATCH_WEIGHTS.category +
-        workloadRaw * MATCH_WEIGHTS.workload,
-    );
+    const { scores, totalScore } = computeWeightedMatchScores({
+      distance: distanceRaw,
+      expiryUrgency: expiryRaw,
+      capacity: 0.5,
+      category: 1.0,
+      workload: workloadRaw,
+    });
 
     const preferredPair = vol.preferredPair === true;
 
@@ -590,33 +516,7 @@ export function scoreVolunteerMatches(params: {
           active_open_tasks: vol.activeOpenTasks,
           max_concurrent_tasks: vol.maxConcurrentTasks,
         },
-        scores: {
-          distance: {
-            raw: distanceRaw,
-            weight: MATCH_WEIGHTS.distance,
-            weighted: round4(distanceRaw * MATCH_WEIGHTS.distance),
-          },
-          expiry_urgency: {
-            raw: expiryRaw,
-            weight: MATCH_WEIGHTS.expiryUrgency,
-            weighted: round4(expiryRaw * MATCH_WEIGHTS.expiryUrgency),
-          },
-          capacity: {
-            raw: capacityRaw,
-            weight: MATCH_WEIGHTS.capacity,
-            weighted: round4(capacityRaw * MATCH_WEIGHTS.capacity),
-          },
-          category: {
-            raw: categoryRaw,
-            weight: MATCH_WEIGHTS.category,
-            weighted: round4(categoryRaw * MATCH_WEIGHTS.category),
-          },
-          workload: {
-            raw: workloadRaw,
-            weight: MATCH_WEIGHTS.workload,
-            weighted: round4(workloadRaw * MATCH_WEIGHTS.workload),
-          },
-        },
+        scores,
         total_score: totalScore,
         tie_breaker: {
           preferred_pair: preferredPair,
@@ -627,17 +527,12 @@ export function scoreVolunteerMatches(params: {
     });
   }
 
-  scored.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    if (a.preferredPair !== b.preferredPair) return a.preferredPair ? -1 : 1;
-    if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm;
-    return a.targetId.localeCompare(b.targetId);
-  });
-
-  const top = scored.slice(0, limit).map((item, idx) => ({
-    ...item,
-    rank: idx + 1,
-  }));
+  const top = sortByMatchTieBreaker(scored)
+    .slice(0, limit)
+    .map((item, idx) => ({
+      ...item,
+      rank: idx + 1,
+    }));
 
   return { recommendations: top, disqualified };
 }

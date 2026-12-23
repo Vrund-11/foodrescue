@@ -102,6 +102,15 @@ export const envSchema = z
         message: 'Production S3 credentials must not use default minioadmin credentials',
       });
     }
+
+    const corsOrigins = parseCorsOrigins(env.CORS_ORIGINS);
+    if (corsOrigins.length === 0 || corsOrigins.includes('*')) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['CORS_ORIGINS'],
+        message: 'CORS_ORIGINS must not contain wildcard "*" in production',
+      });
+    }
   });
 
 export type AppEnv = z.infer<typeof envSchema>;

@@ -1,3 +1,4 @@
+import { OUTBOX_EVENT_TYPES } from '@foodrescue/contracts';
 import type { Logger } from 'pino';
 import type { Transporter } from 'nodemailer';
 import type { PoolLike } from '../types.js';
@@ -38,17 +39,17 @@ export function buildNotificationCopy(data: NotificationJobData): NotificationCo
   const areaHint = data.coarseAreaLabel ? ` (${data.coarseAreaLabel})` : '';
 
   switch (data.eventType) {
-    case 'reservation.created':
+    case OUTBOX_EVENT_TYPES.RESERVATION_CREATED:
     case 'reservation_created':
       return {
         title: 'Listing reserved',
         body: `${safeTitle}${areaHint} has been reserved. Assign a volunteer to coordinate pickup.`,
         emailSubject: `[FoodRescue] Reservation confirmed: ${safeTitle}`,
-        resourceType: data.reservationId ? 'reservation' : 'food_listing',
-        resourceId: data.reservationId ?? data.listingId ?? null,
+        resourceType: data.listingId ? 'food_listing' : 'reservation',
+        resourceId: data.listingId ?? data.reservationId ?? null,
       };
 
-    case 'reservation.cancelled':
+    case OUTBOX_EVENT_TYPES.RESERVATION_CANCELLED:
     case 'reservation_cancelled':
       return {
         title: 'Reservation cancelled',
@@ -58,7 +59,7 @@ export function buildNotificationCopy(data: NotificationJobData): NotificationCo
         resourceId: data.listingId ?? data.reservationId ?? null,
       };
 
-    case 'reservation.expired':
+    case OUTBOX_EVENT_TYPES.RESERVATION_EXPIRED:
     case 'reservation_expired':
       return {
         title: 'Reservation hold expired',
@@ -68,6 +69,8 @@ export function buildNotificationCopy(data: NotificationJobData): NotificationCo
         resourceId: data.listingId ?? data.reservationId ?? null,
       };
 
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_ASSIGNED:
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_REASSIGNED:
     case 'pickup.assigned':
     case 'task.assigned':
     case 'pickup_assigned':
@@ -79,7 +82,43 @@ export function buildNotificationCopy(data: NotificationJobData): NotificationCo
         resourceId: data.pickupTaskId ?? data.listingId ?? null,
       };
 
-    case 'pickup.reminder':
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_ACCEPTED:
+    case 'pickup.accepted':
+    case 'task.accepted':
+    case 'pickup_task_accepted':
+      return {
+        title: 'Pickup task accepted',
+        body: `A volunteer accepted pickup for ${safeTitle}${areaHint}.`,
+        emailSubject: `[FoodRescue] Pickup accepted: ${safeTitle}`,
+        resourceType: 'pickup_task',
+        resourceId: data.pickupTaskId ?? data.listingId ?? null,
+      };
+
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_COLLECTED:
+    case 'pickup.collected':
+    case 'task.collected':
+    case 'pickup_task_collected':
+      return {
+        title: 'Food collected from donor',
+        body: `${safeTitle}${areaHint} has been collected and is in transit.`,
+        emailSubject: `[FoodRescue] Food collected: ${safeTitle}`,
+        resourceType: 'pickup_task',
+        resourceId: data.pickupTaskId ?? data.listingId ?? null,
+      };
+
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_DELIVERED:
+    case 'pickup.delivered':
+    case 'task.delivered':
+    case 'pickup_task_delivered':
+      return {
+        title: 'Delivery completed',
+        body: `${safeTitle}${areaHint} has been delivered to the recipient organisation.`,
+        emailSubject: `[FoodRescue] Delivery completed: ${safeTitle}`,
+        resourceType: 'pickup_task',
+        resourceId: data.pickupTaskId ?? data.listingId ?? null,
+      };
+
+    case OUTBOX_EVENT_TYPES.PICKUP_REMINDER:
     case 'pickup_reminder':
       return {
         title: 'Pickup window reminder',
@@ -89,8 +128,10 @@ export function buildNotificationCopy(data: NotificationJobData): NotificationCo
         resourceId: data.pickupTaskId ?? data.listingId ?? null,
       };
 
-    case 'pickup.missed':
-    case 'pickup.escalated':
+    case OUTBOX_EVENT_TYPES.PICKUP_MISSED:
+    case OUTBOX_EVENT_TYPES.PICKUP_ESCALATED:
+    case OUTBOX_EVENT_TYPES.LISTING_PICKUP_FAILED:
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_FAILED:
     case 'pickup.failed':
     case 'task.failed':
     case 'pickup_escalated':
@@ -102,7 +143,7 @@ export function buildNotificationCopy(data: NotificationJobData): NotificationCo
         resourceId: data.pickupTaskId ?? data.listingId ?? null,
       };
 
-    case 'listing.expiring_soon':
+    case OUTBOX_EVENT_TYPES.LISTING_EXPIRING_SOON:
     case 'listing_expiring_soon':
       return {
         title: 'Listing expiring soon',
@@ -112,7 +153,7 @@ export function buildNotificationCopy(data: NotificationJobData): NotificationCo
         resourceId: data.listingId ?? null,
       };
 
-    case 'listing.expired':
+    case OUTBOX_EVENT_TYPES.LISTING_EXPIRED:
     case 'listing_expired_alert':
       return {
         title: 'Listing expired',

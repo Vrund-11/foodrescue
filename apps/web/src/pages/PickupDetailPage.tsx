@@ -43,15 +43,27 @@ export default function PickupDetailPage() {
   const [failModalOpen, setFailModalOpen] = useState(false);
   const [failReason, setFailReason] = useState('');
 
-  const tasksQuery = useQuery({
-    queryKey: ['pickup-tasks', session?.activeOrganisationId],
-    queryFn: () => api.listVolunteerPickupTasks(),
-    enabled: Boolean(session),
+  const taskQuery = useQuery({
+    queryKey: ['pickup-task', taskId, session?.activeOrganisationId],
+    queryFn: () => api.getPickupTask(taskId!),
+    enabled: Boolean(session && taskId),
   });
 
-  const task = tasksQuery.data?.data.find((t) => t.id === taskId);
+  const proofsQuery = useQuery({
+    queryKey: ['pickup-task-proofs', taskId, session?.activeOrganisationId],
+    queryFn: () => api.listTaskProofs(taskId!),
+    enabled: Boolean(session && taskId),
+  });
+
+  const task = taskQuery.data?.task;
+  const serverProofConfirmed = (proofsQuery.data?.data ?? []).some(
+    (p) => p.type === 'delivery_photo' && p.confirmedAt !== null,
+  );
+  const effectiveProofUploaded = proofUploaded || serverProofConfirmed;
 
   const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ['pickup-task', taskId] });
+    void queryClient.invalidateQueries({ queryKey: ['pickup-task-proofs', taskId] });
     void queryClient.invalidateQueries({ queryKey: ['pickup-tasks'] });
     void queryClient.invalidateQueries({ queryKey: ['listings'] });
   };
@@ -158,6 +170,7 @@ export default function PickupDetailPage() {
         generateIdempotencyKey(),
       );
       setProofUploaded(true);
+      void queryClient.invalidateQueries({ queryKey: ['pickup-task-proofs', taskId] });
     } catch (err) {
       setUploadError(
         err instanceof Error
@@ -169,7 +182,7 @@ export default function PickupDetailPage() {
     }
   };
 
-  if (tasksQuery.isLoading) {
+  if (taskQuery.isLoading) {
     return <div className="mx-auto h-96 max-w-md animate-pulse rounded-xl bg-white" />;
   }
 
@@ -180,6 +193,7 @@ export default function PickupDetailPage() {
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           <span>Back to pickup queue</span>
         </Link>
+        {taskQuery.error ? <ApiErrorBanner error={taskQuery.error} onRetry={() => void taskQuery.refetch()} /> : null}
         <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-700">
           Pickup task not found or already reassigned.
         </div>
@@ -188,6 +202,7 @@ export default function PickupDetailPage() {
   }
 
   const currentIdx = STEPPER_STEPS.findIndex((s) => s.status === task.status);
+  const isTerminalOutcome = ['rejected', 'failed', 'reassigned', 'cancelled'].includes(task.status);
   const activeErr =
     acceptMutation.error ??
     rejectMutation.error ??
@@ -196,8 +211,8 @@ export default function PickupDetailPage() {
     deliverMutation.error ??
     failMutation.error;
 
-  const lat = task.latitude ?? task.listing?.latitude ?? 12.9784;
-  const lng = task.longitude ?? task.listing?.longitude ?? 77.6408;
+  const lat = task.latitude ?? task.listing?.latitude ?? null;
+  const lng = task.longitude ?? task.listing?.longitude ?? null;
 
   return (
     <div className="mx-auto max-w-md space-y-5 pb-12">
@@ -236,6 +251,19 @@ export default function PickupDetailPage() {
         </ol>
       </nav>
 
+      {isTerminalOutcome ? (
+        <div
+          role="status"
+          className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-semibold text-red-950"
+        >
+          <p>
+            This pickup task is in terminal status:{' '}
+            <span className="font-bold">{formatPickupStatus(task.status)}</span>.
+          </p>
+          {task.failureReason ? <p className="mt-1 font-normal">Reason: {task.failureReason}</p> : null}
+        </div>
+      ) : null}
+
       {task.status === 'assigned' ? (
         <div className="flex items-center justify-between rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-950">
           <span>Offer accept deadline</span>
@@ -263,15 +291,21 @@ export default function PickupDetailPage() {
         </div>
 
         <div className="grid grid-cols-2 gap-2 pt-2">
-          <a
-            href={buildOsmDirectionsUrl(lat, lng)}
-            target="_blank"
-            rel="noreferrer"
-            className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-lg border-2 border-[#2563EB] bg-white px-3 py-2 text-xs font-bold text-[#2563EB]"
-          >
-            <Navigation className="h-4 w-4" aria-hidden="true" />
-            <span>OSM Directions</span>
-          </a>
+          {typeof lat === 'number' && typeof lng === 'number' ? (
+            <a
+              href={buildOsmDirectionsUrl(lat, lng)}
+              target="_blank"
+              rel="noreferrer"
+              className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-lg border-2 border-[#2563EB] bg-white px-3 py-2 text-xs font-bold text-[#2563EB]"
+            >
+              <Navigation className="h-4 w-4" aria-hidden="true" />
+              <span>OSM Directions</span>
+            </a>
+          ) : (
+            <div className="flex min-h-[48px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-500">
+              Coordinates unavailable
+            </div>
+          )}
 
           {task.donorContact?.phone ? (
             <a
@@ -373,7 +407,7 @@ export default function PickupDetailPage() {
               </div>
             ) : null}
 
-            {selectedFile && !proofUploaded ? (
+            {selectedFile && !effectiveProofUploaded ? (
               <button
                 type="button"
                 disabled={uploading}
@@ -385,7 +419,7 @@ export default function PickupDetailPage() {
               </button>
             ) : null}
 
-            {proofUploaded ? (
+            {effectiveProofUploaded ? (
               <div className="flex items-center gap-2 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-xs font-semibold text-emerald-900">
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                 <span>Proof confirmed and checksum verified.</span>
@@ -394,7 +428,7 @@ export default function PickupDetailPage() {
 
             <button
               type="button"
-              disabled={!proofUploaded || deliverMutation.isPending}
+              disabled={!effectiveProofUploaded || deliverMutation.isPending}
               onClick={() => deliverMutation.mutate()}
               className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-[#EA580C] px-5 py-3 text-base font-bold text-black disabled:opacity-50"
             >

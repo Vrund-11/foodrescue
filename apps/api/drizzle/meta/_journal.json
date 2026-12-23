@@ -15,6 +15,13 @@
       "when": 1797958054127,
       "tag": "0001_constraints_and_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797958055000,
+      "tag": "0002_invite_tokens",
+      "breakpoints": true
     }
   ]
 }

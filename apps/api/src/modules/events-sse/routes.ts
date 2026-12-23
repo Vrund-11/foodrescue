@@ -1,12 +1,13 @@
 import { parseCorsOrigins, type AppEnv } from '@foodrescue/config';
-import { ERROR_CODES } from '@foodrescue/contracts';
+import { ERROR_CODES, type SseBroadcastEvent } from '@foodrescue/contracts';
 import { and, asc, eq, gt, isNull, or, sql, type SQL } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
+import type { Redis } from 'ioredis';
 import { decodeJwt } from 'jose';
 import type { DbClient } from '../../db/client.js';
 import { sseEvents } from '../../db/schema/index.js';
 import { AppError } from '../../errors.js';
-import { sseLocalBus, type SseBroadcastEvent } from '../../lib/outbox.js';
+import { SSE_REDIS_CHANNEL, sseLocalBus } from '../../lib/outbox.js';
 import {
   ACCESS_COOKIE_NAME,
   createAuthGuards,
@@ -21,7 +22,7 @@ export function isAuthorizedSseEvent(
   evt: Pick<
     SseBroadcastEvent,
     'channelOrgId' | 'channelUserId' | 'platformBroadcast'
-  >,
+  > & { eventType?: string },
   auth: Pick<AuthContext, 'userId' | 'activeOrganisationId' | 'activeRole'>,
 ): boolean {
   if (evt.channelUserId !== null) {
@@ -33,6 +34,10 @@ export function isAuthorizedSseEvent(
   }
 
   if (evt.channelOrgId !== null && evt.channelOrgId === auth.activeOrganisationId) {
+    return true;
+  }
+
+  if (evt.eventType === 'listing.updated' && evt.platformBroadcast) {
     return true;
   }
 
@@ -57,11 +62,17 @@ function buildSseScopeWhere(auth: AuthContext): SQL {
     eq(sseEvents.channelOrgId, auth.activeOrganisationId),
   )!;
 
+  const publicListingFeedMatch = and(
+    isNull(sseEvents.channelUserId),
+    eq(sseEvents.eventType, 'listing.updated'),
+    eq(sseEvents.platformBroadcast, true),
+  )!;
+
   if (auth.activeRole === 'platform_admin') {
     return or(userMatch, orgMatch, eq(sseEvents.platformBroadcast, true))!;
   }
 
-  return or(userMatch, orgMatch)!;
+  return or(userMatch, orgMatch, publicListingFeedMatch)!;
 }
 
 function formatSseFrame(id: number | string, event: string, data: Record<string, unknown>): string {
@@ -70,16 +81,76 @@ function formatSseFrame(id: number | string, event: string, data: Record<string,
 
 export async function registerSseRoutes(
   app: FastifyInstance,
-  deps: { db: DbClient; env: AppEnv },
+  deps: { db: DbClient; env: AppEnv; redis?: Redis | null },
 ): Promise<void> {
-  const { db, env } = deps;
+  const { db, env, redis } = deps;
   const { authenticate } = createAuthGuards(db, env);
-  const allowedOrigins = new Set(parseCorsOrigins(env.CORS_ORIGINS));
+  const allowedOrigins = new Set(
+    parseCorsOrigins(env.CORS_ORIGINS)
+      .filter((o) => o !== '*')
+      .map((o) => {
+        try {
+          return new URL(o).origin;
+        } catch {
+          return o;
+        }
+      }),
+  );
   const activeCleanups = new Set<() => void>();
+
+  let redisSub: Redis | null = null;
+  if (
+    redis &&
+    typeof redis.duplicate === 'function' &&
+    (redis.status === 'ready' || redis.status === 'connecting')
+  ) {
+    const sub = redis.duplicate({
+      lazyConnect: true,
+      enableOfflineQueue: false,
+      maxRetriesPerRequest: 1,
+    });
+    sub.on('error', () => undefined);
+    sub.on('message', (channel, rawMessage) => {
+      if (channel !== SSE_REDIS_CHANNEL) return;
+      try {
+        const parsed = JSON.parse(rawMessage) as Partial<SseBroadcastEvent>;
+        if (
+          typeof parsed.id === 'number' &&
+          Number.isFinite(parsed.id) &&
+          typeof parsed.eventType === 'string' &&
+          parsed.payloadJson &&
+          typeof parsed.payloadJson === 'object'
+        ) {
+          sseLocalBus.emit('sse', {
+            id: parsed.id,
+            eventType: parsed.eventType,
+            channelOrgId: parsed.channelOrgId ?? null,
+            channelUserId: parsed.channelUserId ?? null,
+            platformBroadcast: Boolean(parsed.platformBroadcast),
+            payloadJson: parsed.payloadJson,
+          });
+        }
+      } catch {
+        // Ignore malformed pub/sub message
+      }
+    });
+    try {
+      await sub.connect();
+      await sub.subscribe(SSE_REDIS_CHANNEL);
+      redisSub = sub;
+    } catch {
+      sub.disconnect();
+    }
+  }
 
   app.addHook('onClose', async () => {
     for (const fn of [...activeCleanups]) {
       fn();
+    }
+    if (redisSub) {
+      await redisSub.unsubscribe(SSE_REDIS_CHANNEL).catch(() => undefined);
+      redisSub.disconnect();
+      redisSub = null;
     }
   });
 
@@ -118,13 +189,19 @@ export async function registerSseRoutes(
       let forceSnapshotReason: string | null = null;
 
       if (rawLastEventId !== undefined) {
-        const str = Array.isArray(rawLastEventId)
+        const str = (Array.isArray(rawLastEventId)
           ? rawLastEventId[0]
-          : String(rawLastEventId);
-        if (!str || !/^\d+$/.test(str.trim())) {
+          : String(rawLastEventId)
+        )?.trim();
+        if (!str || !/^\d{1,16}$/.test(str)) {
           forceSnapshotReason = 'invalid_last_event_id';
         } else {
-          parsedLastId = Number(str.trim());
+          const parsed = Number(str);
+          if (!Number.isSafeInteger(parsed) || parsed < 0) {
+            forceSnapshotReason = 'invalid_last_event_id';
+          } else {
+            parsedLastId = parsed;
+          }
         }
       }
 
@@ -133,12 +210,14 @@ export async function registerSseRoutes(
         'Cache-Control': 'no-cache, no-transform',
         Connection: 'keep-alive',
         'X-Accel-Buffering': 'no',
+        'X-Content-Type-Options': 'nosniff',
         'X-Request-Id': request.id,
       };
       const origin = request.headers.origin;
-      if (origin && (allowedOrigins.has('*') || allowedOrigins.has(origin))) {
+      if (origin && allowedOrigins.has(origin)) {
         headers['Access-Control-Allow-Origin'] = origin;
         headers['Access-Control-Allow-Credentials'] = 'true';
+        headers['Vary'] = 'Origin';
       }
 
       reply.hijack();

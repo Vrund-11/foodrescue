@@ -59,6 +59,16 @@ describe('outbox relay & routing', () => {
     expect(published.publishSse).toBe(false);
     expect(published.targets.map((t) => t.queue)).toEqual(['matching', 'analytics']);
 
+    const taskAssigned = routeOutboxEvent(
+      makeOutboxRow({ aggregate_type: 'pickup_task', event_type: 'pickup_task.assigned' }),
+    );
+    expect(taskAssigned.targets.map((t) => t.queue)).toEqual(['notifications']);
+
+    const taskDelivered = routeOutboxEvent(
+      makeOutboxRow({ aggregate_type: 'pickup_task', event_type: 'pickup_task.delivered' }),
+    );
+    expect(taskDelivered.targets.map((t) => t.queue)).toEqual(['notifications', 'analytics']);
+
     const reserved = routeOutboxEvent(
       makeOutboxRow({
         aggregate_type: 'reservation',
@@ -159,7 +169,7 @@ describe('outbox relay & routing', () => {
       }),
     );
     expect(publish).toHaveBeenCalledTimes(1);
-    expect(publish).toHaveBeenCalledWith(SSE_PUBSUB_CHANNEL, expect.stringContaining('"listing.expired"'));
+    expect(publish).toHaveBeenCalledWith(SSE_PUBSUB_CHANNEL, expect.stringContaining('"eventType":"listing.expired"'));
     expect(updates.filter((u) => u.sql.includes("status = 'dispatched'"))).toHaveLength(2);
   });
 

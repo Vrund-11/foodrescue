@@ -90,6 +90,29 @@ export const OUTBOX_STATUS_ENUM = ['pending', 'processing', 'dispatched', 'faile
 export type OutboxStatus = (typeof OUTBOX_STATUS_ENUM)[number];
 export const outboxStatusSchema = z.enum(OUTBOX_STATUS_ENUM);
 
+export const OUTBOX_EVENT_TYPES = {
+  LISTING_PUBLISHED: 'listing.published',
+  LISTING_UPDATED: 'listing.updated',
+  LISTING_REOPENED: 'listing.reopened',
+  LISTING_CLOSED: 'listing.closed',
+  LISTING_EXPIRED: 'listing.expired',
+  LISTING_EXPIRING_SOON: 'listing.expiring_soon',
+  LISTING_PICKUP_FAILED: 'listing.pickup_failed',
+  RESERVATION_CREATED: 'reservation.created',
+  RESERVATION_CANCELLED: 'reservation.cancelled',
+  RESERVATION_EXPIRED: 'reservation.expired',
+  PICKUP_TASK_ASSIGNED: 'pickup_task.assigned',
+  PICKUP_TASK_REASSIGNED: 'pickup_task.reassigned',
+  PICKUP_TASK_ACCEPTED: 'pickup_task.accepted',
+  PICKUP_TASK_COLLECTED: 'pickup_task.collected',
+  PICKUP_TASK_DELIVERED: 'pickup_task.delivered',
+  PICKUP_TASK_FAILED: 'pickup_task.failed',
+  PICKUP_REMINDER: 'pickup.reminder',
+  PICKUP_MISSED: 'pickup.missed',
+  PICKUP_ESCALATED: 'pickup.escalated',
+} as const;
+export type OutboxEventType = (typeof OUTBOX_EVENT_TYPES)[keyof typeof OUTBOX_EVENT_TYPES];
+
 export const ALLERGEN_ENUM = [
   'gluten',
   'dairy',

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import type { FoodUnit } from '@foodrescue/contracts';
+import type { FoodUnit, SseBroadcastEvent } from '@foodrescue/contracts';
 import type { Redis } from 'ioredis';
 import type { DbClient } from '../db/client.js';
 import {
@@ -11,14 +11,7 @@ import {
 
 export const SSE_REDIS_CHANNEL = 'foodrescue:sse';
 
-export interface SseBroadcastEvent {
-  id: number;
-  eventType: string;
-  channelOrgId: string | null;
-  channelUserId: string | null;
-  platformBroadcast: boolean;
-  payloadJson: Record<string, unknown>;
-}
+export type { SseBroadcastEvent };
 
 export const sseLocalBus = new EventEmitter();
 sseLocalBus.setMaxListeners(500);

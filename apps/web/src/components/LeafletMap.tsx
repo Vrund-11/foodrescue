@@ -120,7 +120,9 @@ export function LeafletMap({
         fillOpacity: 0.95,
       });
 
-      circle.bindTooltip(marker.label, { direction: 'top', offset: [0, -8] });
+      const tooltipEl = document.createElement('span');
+      tooltipEl.textContent = marker.label;
+      circle.bindTooltip(tooltipEl, { direction: 'top', offset: [0, -8] });
       circle.on('click', () => {
         selectCallbackRef.current?.(marker.id);
       });

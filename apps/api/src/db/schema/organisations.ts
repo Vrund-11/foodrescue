@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import {
   boolean,
+  char,
   doublePrecision,
   index,
   integer,
@@ -99,6 +100,8 @@ export const memberships = pgTable(
       .references(() => users.id, { onDelete: 'restrict' }),
     role: membershipRolePgEnum('role').notNull(),
     status: membershipStatusPgEnum('status').notNull().default('active'),
+    inviteTokenHash: char('invite_token_hash', { length: 64 }),
+    inviteTokenExpiresAt: timestamp('invite_token_expires_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),

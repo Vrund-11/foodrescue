@@ -8,7 +8,7 @@ import {
 import { cn } from '@foodrescue/ui';
 import { useQuery } from '@tanstack/react-query';
 import { Filter, List, Lock, Map as MapIcon, MapPin, PlusCircle, Sliders } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AllergenChips } from '../components/AllergenChips.js';
 import { ApiErrorBanner } from '../components/ApiErrorBanner.js';
@@ -40,6 +40,11 @@ export default function ListingsPage() {
     isDonor ? '' : 'published',
   );
   const [mineOnly, setMineOnly] = useState<boolean>(isDonor);
+
+  useEffect(() => {
+    setMineOnly(isDonor);
+    setStatusFilter(isDonor ? '' : 'published');
+  }, [session?.activeOrganisationId, isDonor]);
   const [category, setCategory] = useState<string>('');
   const [storageCondition, setStorageCondition] = useState<StorageCondition | ''>('');
   const [radiusKm, setRadiusKm] = useState<number>(15);
@@ -72,9 +77,9 @@ export default function ListingsPage() {
         mine: mineOnly || undefined,
         category: category || undefined,
         storage_condition: storageCondition || undefined,
-        near_lat: DEFAULT_CENTER[0],
-        near_lng: DEFAULT_CENTER[1],
-        radius_km: radiusKm,
+        near_lat: mineOnly ? undefined : DEFAULT_CENTER[0],
+        near_lng: mineOnly ? undefined : DEFAULT_CENTER[1],
+        radius_km: mineOnly ? undefined : radiusKm,
         exclude_allergens: excludeAllergens,
         expires_before: expiresBeforeIso,
         limit: 40,
@@ -116,6 +121,7 @@ export default function ListingsPage() {
     setRadiusKm(25);
     setExpiryWindow('all');
     setExcludeAllergens([]);
+    setMineOnly(isDonor);
     setStatusFilter(isDonor ? '' : 'published');
   };
 

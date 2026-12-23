@@ -20,6 +20,7 @@ import {
 import {
   detectMimeFromMagicBytes,
   presignS3Url,
+  s3GetObject,
   sha256Hex,
   verifyUploadBuffer,
 } from '../src/lib/upload-verify.js';
@@ -409,16 +410,55 @@ describe('Matching Engine, Eligibility Gates, PII Redaction, Upload Verify, SSE 
 
     it('generates SigV4 presigned URLs with expiry and signature', () => {
       const env = loadEnv({ NODE_ENV: 'test' });
-      const url = presignS3Url({
+      const putUrl = presignS3Url({
         env,
         method: 'PUT',
         objectKey: 'proofs/org/listing/task/file.png',
+        contentType: 'image/png',
+        contentLength: 128,
         expiresInSeconds: 300,
         now,
       });
-      expect(url).toContain('X-Amz-Algorithm=AWS4-HMAC-SHA256');
-      expect(url).toContain('X-Amz-Expires=300');
-      expect(url).toContain('X-Amz-Signature=');
+      expect(putUrl).toContain('X-Amz-Algorithm=AWS4-HMAC-SHA256');
+      expect(putUrl).toContain('X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost');
+      expect(putUrl).toContain('X-Amz-Expires=300');
+      expect(putUrl).toContain('X-Amz-Signature=');
+
+      const getUrl = presignS3Url({
+        env,
+        method: 'GET',
+        objectKey: 'proofs/org/listing/task/file.png',
+        responseContentDisposition: 'attachment',
+        responseContentType: 'image/png',
+        expiresInSeconds: 300,
+        now,
+      });
+      expect(getUrl).toContain('response-content-disposition=attachment');
+      expect(getUrl).toContain('response-content-type=image%2Fpng');
+      expect(getUrl).toContain('X-Amz-Signature=');
+    });
+
+    it('aborts s3GetObject stream immediately when streamed bytes exceed maxBytes without content-length', async () => {
+      const { createServer } = await import('node:http');
+      const server = createServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'image/png' });
+        res.write(Buffer.alloc(1024, 1));
+        res.write(Buffer.alloc(1024, 2));
+        res.end();
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      try {
+        const env = loadEnv({ NODE_ENV: 'test', S3_ENDPOINT: `http://127.0.0.1:${port}` });
+        await expect(
+          s3GetObject({ env, objectKey: 'proofs/test.png', maxBytes: 1500 }),
+        ).rejects.toMatchObject({ statusCode: 413, code: ERROR_CODES.PAYLOAD_TOO_LARGE });
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve())),
+        );
+      }
     });
   });
 
@@ -453,6 +493,18 @@ describe('Matching Engine, Eligibility Gates, PII Redaction, Upload Verify, SSE 
           orgAViewer,
         ),
       ).toBe(false);
+
+      expect(
+        isAuthorizedSseEvent(
+          {
+            eventType: 'listing.updated',
+            channelOrgId: orgB,
+            channelUserId: null,
+            platformBroadcast: true,
+          },
+          orgAViewer,
+        ),
+      ).toBe(true);
 
       expect(
         isAuthorizedSseEvent(

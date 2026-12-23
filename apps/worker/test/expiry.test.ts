@@ -54,7 +54,7 @@ function createFakeExpiryPool(options: {
         } as never;
       }
 
-      if (sql.includes('FROM reservations r') && sql.includes('FOR UPDATE OF r SKIP LOCKED')) {
+      if (sql.includes('FROM reservations r') && sql.includes('FOR UPDATE OF fl SKIP LOCKED')) {
         if (!options.staleReservationListingUnexpired) {
           return { rows: [], rowCount: 0 } as never;
         }
@@ -70,11 +70,31 @@ function createFakeExpiryPool(options: {
               listing_pickup_end_at: new Date(now.getTime() + 90 * 60_000),
               listing_quantity: '5.000',
               listing_unit: 'trays',
+              listing_storage_condition: 'hot_held',
+              listing_zone_id: null,
               listing_estimated_meals: null,
             },
           ],
           rowCount: 1,
         } as never;
+      }
+
+      if (sql.includes('FROM recipient_capacities') && sql.includes('FOR UPDATE')) {
+        return {
+          rows: [
+            {
+              id: 'cap-1',
+              zone_id: null,
+              storage_condition: 'hot_held',
+              reserved_quantity: '10.000',
+            },
+          ],
+          rowCount: 1,
+        } as never;
+      }
+
+      if (sql.includes('INSERT INTO sse_events')) {
+        return { rows: [{ id: 700 }], rowCount: 1 } as never;
       }
 
       if (sql.includes('UPDATE reservations') && sql.includes('RETURNING id')) {
@@ -123,11 +143,12 @@ describe('expiry handler', () => {
     expect(selectListings?.sql).toContain('FOR UPDATE SKIP LOCKED');
 
     const capRelease = queries.find((q) => q.sql.includes('UPDATE recipient_capacities'));
-    expect(capRelease?.values).toEqual([now, 'org-ngo', '10.000', 'kg']);
+    expect(capRelease?.values).toEqual([now, '10.000', 'cap-1']);
 
     const outboxInsert = queries.find((q) => q.sql.includes('INSERT INTO outbox_events'));
     expect(outboxInsert).toBeDefined();
-    expect(String(outboxInsert?.values?.[1])).toContain('"publishSse":true');
+    expect(outboxInsert?.values?.[1]).toBe('listing.expired');
+    expect(String(outboxInsert?.values?.[2])).toContain('"publishSse":true');
 
     const sseInsert = queries.find((q) => q.sql.includes('INSERT INTO sse_events'));
     expect(sseInsert).toBeDefined();

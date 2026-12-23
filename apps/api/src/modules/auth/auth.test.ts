@@ -117,6 +117,17 @@ describe('Auth, RBAC, and Core API', () => {
         statusCode: 403,
         code: ERROR_CODES.CSRF_ORIGIN_MISMATCH,
       });
+
+      await expect(
+        hook({
+          method: 'POST',
+          headers: { 'sec-fetch-site': 'cross-site' },
+          cookies: { [ACCESS_COOKIE_NAME]: 'abc' },
+        } as never),
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        code: ERROR_CODES.CSRF_ORIGIN_MISMATCH,
+      });
     });
 
     it('exposes /api/v1/health, /api/v1/meta, OpenAPI JSON, and X-Request-Id without DB', async () => {
@@ -245,13 +256,17 @@ describe('Auth, RBAC, and Core API', () => {
       expect(meRes.statusCode).toBe(200);
       expect(meRes.json().user.email).toBe(uniqueEmail);
 
-      // Refresh rotates token1 -> token2
+      // Refresh rotates token1 -> token2 even if X-Organisation-Id header is stale/foreign (falls back before rotating)
       const refresh1 = await app.inject({
         method: 'POST',
         url: '/api/v1/auth/refresh',
-        headers: { cookie: `${REFRESH_COOKIE_NAME}=${token1}` },
+        headers: {
+          cookie: `${REFRESH_COOKIE_NAME}=${token1}`,
+          'x-organisation-id': '11111111-1111-4111-8111-111111111199',
+        },
       });
       expect(refresh1.statusCode).toBe(200);
+      expect(refresh1.json().activeOrganisationId).toBe(regBody.activeOrganisationId);
       const token2 = getCookieValue(refresh1.headers['set-cookie'], REFRESH_COOKIE_NAME);
       expect(token2).toBeTruthy();
       expect(token2).not.toBe(token1);
@@ -271,6 +286,29 @@ describe('Auth, RBAC, and Core API', () => {
         headers: { cookie: `${REFRESH_COOKIE_NAME}=${token2}` },
       });
       expect(afterReplayRes.statusCode).toBe(401);
+
+      // Logout works with fr_refresh cookie even when fr_access is missing, and revokes family
+      const login2 = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: {
+          email: uniqueEmail,
+          password: 'TestRescue!Password1',
+        },
+      });
+      const token3 = getCookieValue(login2.headers['set-cookie'], REFRESH_COOKIE_NAME);
+      const logoutNoAccess = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/logout',
+        headers: { cookie: `${REFRESH_COOKIE_NAME}=${token3}` },
+      });
+      expect(logoutNoAccess.statusCode).toBe(200);
+      const refreshAfterLogout = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: `${REFRESH_COOKIE_NAME}=${token3}` },
+      });
+      expect(refreshAfterLogout.statusCode).toBe(401);
 
       // CSRF protection blocks untrusted Origin
       const csrfFail = await app.inject({
@@ -364,6 +402,36 @@ describe('Auth, RBAC, and Core API', () => {
       });
       expect(adminMembers.statusCode).toBe(200);
 
+      // Coordinator can read active volunteers via /members (403 for non-volunteers excluded)
+      const coordLogin = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: {
+          email: 'coordinator@hopekitchen.example',
+          password: 'RescueDev123!',
+        },
+      });
+      const coordCookies = extractCookies(coordLogin.headers['set-cookie']);
+      const coordMembers = await app.inject({
+        method: 'GET',
+        url: `/api/v1/organisations/${hopeOrgId}/members`,
+        headers: { cookie: coordCookies },
+      });
+      expect(coordMembers.statusCode).toBe(200);
+      expect(coordMembers.json().data.every((m: { role: string }) => m.role === 'volunteer')).toBe(
+        true,
+      );
+
+      // org_admin can PATCH organisation profile
+      const patchOrg = await app.inject({
+        method: 'PATCH',
+        url: `/api/v1/organisations/${hopeOrgId}`,
+        headers: { cookie: adminCookies },
+        payload: { serviceRadiusKm: 15 },
+      });
+      expect(patchOrg.statusCode).toBe(200);
+      expect(patchOrg.json().serviceRadiusKm).toBe(15);
+
       // Platform admin can inspect Harvest Bistro
       const platformLogin = await app.inject({
         method: 'POST',
@@ -398,21 +466,50 @@ describe('Auth, RBAC, and Core API', () => {
       });
       expect(inviteRes.statusCode).toBe(201);
       const invited = inviteRes.json();
+      expect(typeof invited.inviteToken).toBe('string');
+      expect(invited.inviteToken.length).toBeGreaterThanOrEqual(32);
+
+      // Accept without inviteToken fails 422
+      const acceptNoToken = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/invitations/accept',
+        payload: {
+          membershipId: invited.membershipId,
+          password: 'InvitedVolunteer!2026',
+        },
+      });
+      expect(acceptNoToken.statusCode).toBe(422);
+
+      // Accept with wrong inviteToken fails 403
+      const acceptWrongToken = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/invitations/accept',
+        payload: {
+          membershipId: invited.membershipId,
+          inviteToken: 'wrong-token-value-with-sufficient-length-32-chars',
+          password: 'InvitedVolunteer!2026',
+        },
+      });
+      expect(acceptWrongToken.statusCode).toBe(403);
 
       // Accept without password fails 422
       const acceptNoPwd = await app.inject({
         method: 'POST',
         url: '/api/v1/auth/invitations/accept',
-        payload: { membershipId: invited.membershipId },
+        payload: {
+          membershipId: invited.membershipId,
+          inviteToken: invited.inviteToken,
+        },
       });
       expect(acceptNoPwd.statusCode).toBe(422);
 
-      // Accept with password activates membership & issues session
+      // Accept with password + inviteToken activates membership & issues session
       const acceptOk = await app.inject({
         method: 'POST',
         url: '/api/v1/auth/invitations/accept',
         payload: {
           membershipId: invited.membershipId,
+          inviteToken: invited.inviteToken,
           password: 'InvitedVolunteer!2026',
         },
       });
@@ -423,7 +520,10 @@ describe('Auth, RBAC, and Core API', () => {
       const acceptReplay = await app.inject({
         method: 'POST',
         url: '/api/v1/auth/invitations/accept',
-        payload: { membershipId: invited.membershipId },
+        payload: {
+          membershipId: invited.membershipId,
+          inviteToken: invited.inviteToken,
+        },
       });
       expect(acceptReplay.statusCode).toBe(409);
 
@@ -440,6 +540,7 @@ describe('Auth, RBAC, and Core API', () => {
       });
       expect(existingInviteRes.statusCode).toBe(201);
       const existingInviteId = existingInviteRes.json().membershipId;
+      const existingInviteToken = existingInviteRes.json().inviteToken;
 
       // Unauthenticated caller attempting to accept existing user's invite -> 403 FORBIDDEN!
       const takeoverAttempt = await app.inject({
@@ -447,6 +548,7 @@ describe('Auth, RBAC, and Core API', () => {
         url: '/api/v1/auth/invitations/accept',
         payload: {
           membershipId: existingInviteId,
+          inviteToken: existingInviteToken,
           password: 'AttackerPassword!2026',
         },
       });
@@ -457,7 +559,10 @@ describe('Auth, RBAC, and Core API', () => {
         method: 'POST',
         url: '/api/v1/auth/invitations/accept',
         headers: { cookie: volCookies },
-        payload: { membershipId: existingInviteId },
+        payload: {
+          membershipId: existingInviteId,
+          inviteToken: existingInviteToken,
+        },
       });
       expect(legitimateAccept.statusCode).toBe(200);
 
@@ -475,7 +580,10 @@ describe('Auth, RBAC, and Core API', () => {
       const platformAcceptAttempt = await app.inject({
         method: 'POST',
         url: '/api/v1/auth/invitations/accept',
-        payload: { membershipId: platformInvite!.id },
+        payload: {
+          membershipId: platformInvite!.id,
+          inviteToken: 'dummy-token-value-with-sufficient-length-32chars',
+        },
       });
       expect(platformAcceptAttempt.statusCode).toBe(403);
 

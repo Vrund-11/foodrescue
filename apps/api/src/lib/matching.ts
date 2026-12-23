@@ -6,7 +6,16 @@ import type {
   OrgType,
   StorageCondition,
 } from '@foodrescue/contracts';
-import { validateSafetyDeclaration } from '@foodrescue/contracts';
+import {
+  MATCH_FORMULA_VERSION,
+  MAX_MATCH_RADIUS_KM,
+  computeWeightedMatchScores,
+  getZonedWeekdayAndMinutes,
+  haversineKm,
+  parseHhMmToMinutes,
+  sortByMatchTieBreaker,
+  validateSafetyDeclaration,
+} from '@foodrescue/contracts';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { DbClient } from '../db/client.js';
 import {
@@ -21,26 +30,8 @@ import {
   users,
   zones,
 } from '../db/schema/index.js';
-import { haversineKm } from './geo.js';
 
-export const MATCH_FORMULA_VERSION = 'v1.0.0';
-export const MAX_MATCH_RADIUS_KM = 25;
-
-const WEIGHTS = {
-  distance: 0.3,
-  expiryUrgency: 0.25,
-  capacity: 0.2,
-  category: 0.15,
-  workload: 0.1,
-} as const;
-
-function clamp01(val: number): number {
-  return Math.min(1, Math.max(0, val));
-}
-
-function round4(val: number): number {
-  return Math.round(val * 10_000) / 10_000;
-}
+export { MATCH_FORMULA_VERSION, MAX_MATCH_RADIUS_KM };
 
 export interface ListingForMatch {
   id: string;
@@ -132,41 +123,8 @@ export type GateCheckResult =
   | { eligible: true; gatesPassed: string[]; distanceKm: number; maxRadiusKm: number }
   | { eligible: false; disqualifiedReason: string };
 
-function getZonedWeekdayAndMinutes(date: Date, timeZone: string): { weekday: number; minutes: number } {
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      weekday: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).formatToParts(date);
-    const weekdayStr = parts.find((p) => p.type === 'weekday')?.value ?? 'Sun';
-    const hourStr = parts.find((p) => p.type === 'hour')?.value ?? '0';
-    const minuteStr = parts.find((p) => p.type === 'minute')?.value ?? '0';
-    const dayMap: Record<string, number> = {
-      Sun: 0,
-      Mon: 1,
-      Tue: 2,
-      Wed: 3,
-      Thu: 4,
-      Fri: 5,
-      Sat: 6,
-    };
-    const hour = Number(hourStr) % 24;
-    const minute = Number(minuteStr);
-    return { weekday: dayMap[weekdayStr] ?? date.getUTCDay(), minutes: hour * 60 + minute };
-  } catch {
-    return {
-      weekday: date.getUTCDay(),
-      minutes: date.getUTCHours() * 60 + date.getUTCMinutes(),
-    };
-  }
-}
-
 function parseTimeToMinutes(hhmm: string): number {
-  const [h, m] = hhmm.split(':').map(Number);
-  return (h ?? 0) * 60 + (m ?? 0);
+  return parseHhMmToMinutes(hhmm) ?? 0;
 }
 
 function checkOrgOperatingWindowOverlap(
@@ -307,13 +265,13 @@ export function scoreOrganisationCandidate(
   if (!gate.eligible) return null;
 
   const notes: string[] = [];
-  const distanceRaw = round4(clamp01(1 - gate.distanceKm / gate.maxRadiusKm));
+  const distanceRaw = 1 - gate.distanceKm / gate.maxRadiusKm;
 
   const minutesUntilExpiry = Math.max(
     0,
     (listing.expiresAt.getTime() - now.getTime()) / 60_000,
   );
-  const expiryRaw = round4(clamp01(1 - minutesUntilExpiry / 360));
+  const expiryRaw = 1 - minutesUntilExpiry / 360;
   const estimatedTravelMin = Math.ceil(gate.distanceKm * 3);
   if (minutesUntilExpiry - estimatedTravelMin < 15) {
     notes.push('tight_travel_buffer_advisory');
@@ -321,7 +279,7 @@ export function scoreOrganisationCandidate(
 
   let capacityRaw: number;
   if (org.trackedRemainingCapacity !== null) {
-    capacityRaw = round4(clamp01(org.trackedRemainingCapacity / listing.quantity));
+    capacityRaw = org.trackedRemainingCapacity / listing.quantity;
   } else {
     capacityRaw = 0.5;
     notes.push('unit_capacity_untracked');
@@ -329,25 +287,15 @@ export function scoreOrganisationCandidate(
 
   const isPreferred = org.preferredCategories.includes(listing.category);
   const categoryRaw = isPreferred ? 1.0 : 0.6;
-  const workloadRaw = round4(
-    clamp01(1 - org.activeOpenTasks / Math.max(1, org.maxConcurrentTasks)),
-  );
+  const workloadRaw = 1 - org.activeOpenTasks / Math.max(1, org.maxConcurrentTasks);
 
-  const distanceWeighted = round4(distanceRaw * WEIGHTS.distance);
-  const expiryWeighted = round4(expiryRaw * WEIGHTS.expiryUrgency);
-  const capacityWeighted = round4(capacityRaw * WEIGHTS.capacity);
-  const categoryWeighted = round4(categoryRaw * WEIGHTS.category);
-  const workloadWeighted = round4(workloadRaw * WEIGHTS.workload);
-
-  const totalScore = round4(
-    clamp01(
-      distanceWeighted +
-        expiryWeighted +
-        capacityWeighted +
-        categoryWeighted +
-        workloadWeighted,
-    ),
-  );
+  const { scores, totalScore } = computeWeightedMatchScores({
+    distance: distanceRaw,
+    expiryUrgency: expiryRaw,
+    capacity: capacityRaw,
+    category: categoryRaw,
+    workload: workloadRaw,
+  });
 
   const distanceRounded = Math.round(gate.distanceKm * 100) / 100;
 
@@ -375,17 +323,7 @@ export function scoreOrganisationCandidate(
         active_open_tasks: org.activeOpenTasks,
         max_concurrent_tasks: org.maxConcurrentTasks,
       },
-      scores: {
-        distance: { raw: distanceRaw, weight: WEIGHTS.distance, weighted: distanceWeighted },
-        expiry_urgency: {
-          raw: expiryRaw,
-          weight: WEIGHTS.expiryUrgency,
-          weighted: expiryWeighted,
-        },
-        capacity: { raw: capacityRaw, weight: WEIGHTS.capacity, weighted: capacityWeighted },
-        category: { raw: categoryRaw, weight: WEIGHTS.category, weighted: categoryWeighted },
-        workload: { raw: workloadRaw, weight: WEIGHTS.workload, weighted: workloadWeighted },
-      },
+      scores,
       total_score: totalScore,
       tie_breaker: {
         preferred_pair: Boolean(org.preferredPair),
@@ -470,33 +408,21 @@ export function scoreVolunteerCandidate(
   const gate = checkVolunteerGates(listing, volunteer, options);
   if (!gate.eligible) return null;
 
-  const distanceRaw = round4(clamp01(1 - gate.distanceKm / Math.max(1, gate.maxRadiusKm)));
+  const distanceRaw = 1 - gate.distanceKm / Math.max(1, gate.maxRadiusKm);
   const minutesUntilExpiry = Math.max(
     0,
     (listing.expiresAt.getTime() - now.getTime()) / 60_000,
   );
-  const expiryRaw = round4(clamp01(1 - minutesUntilExpiry / 360));
-  const capacityRaw = 1.0;
-  const categoryRaw = 1.0;
-  const workloadRaw = round4(
-    clamp01(1 - volunteer.activeOpenTasks / Math.max(1, volunteer.maxConcurrentTasks)),
-  );
+  const expiryRaw = 1 - minutesUntilExpiry / 360;
+  const workloadRaw = 1 - volunteer.activeOpenTasks / Math.max(1, volunteer.maxConcurrentTasks);
 
-  const distanceWeighted = round4(distanceRaw * WEIGHTS.distance);
-  const expiryWeighted = round4(expiryRaw * WEIGHTS.expiryUrgency);
-  const capacityWeighted = round4(capacityRaw * WEIGHTS.capacity);
-  const categoryWeighted = round4(categoryRaw * WEIGHTS.category);
-  const workloadWeighted = round4(workloadRaw * WEIGHTS.workload);
-
-  const totalScore = round4(
-    clamp01(
-      distanceWeighted +
-        expiryWeighted +
-        capacityWeighted +
-        categoryWeighted +
-        workloadWeighted,
-    ),
-  );
+  const { scores, totalScore } = computeWeightedMatchScores({
+    distance: distanceRaw,
+    expiryUrgency: expiryRaw,
+    capacity: 1.0,
+    category: 1.0,
+    workload: workloadRaw,
+  });
   const distanceRounded = Math.round(gate.distanceKm * 100) / 100;
 
   return {
@@ -517,17 +443,7 @@ export function scoreVolunteerCandidate(
         active_open_tasks: volunteer.activeOpenTasks,
         max_concurrent_tasks: volunteer.maxConcurrentTasks,
       },
-      scores: {
-        distance: { raw: distanceRaw, weight: WEIGHTS.distance, weighted: distanceWeighted },
-        expiry_urgency: {
-          raw: expiryRaw,
-          weight: WEIGHTS.expiryUrgency,
-          weighted: expiryWeighted,
-        },
-        capacity: { raw: capacityRaw, weight: WEIGHTS.capacity, weighted: capacityWeighted },
-        category: { raw: categoryRaw, weight: WEIGHTS.category, weighted: categoryWeighted },
-        workload: { raw: workloadRaw, weight: WEIGHTS.workload, weighted: workloadWeighted },
-      },
+      scores,
       total_score: totalScore,
       tie_breaker: {
         preferred_pair: Boolean(volunteer.preferredPair),
@@ -539,12 +455,7 @@ export function scoreVolunteerCandidate(
 }
 
 export function sortScoredCandidates(candidates: ScoredCandidate[]): ScoredCandidate[] {
-  return [...candidates].sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    if (a.preferredPair !== b.preferredPair) return a.preferredPair ? -1 : 1;
-    if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm;
-    return a.targetId.localeCompare(b.targetId);
-  });
+  return sortByMatchTieBreaker(candidates);
 }
 
 export async function computeAndStoreMatchesForListing(params: {

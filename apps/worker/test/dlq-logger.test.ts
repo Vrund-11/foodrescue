@@ -55,14 +55,28 @@ describe('DLQ redaction & worker logger', () => {
     expect(redacted.self).toBe('[Circular]');
   });
 
-  it('scrubs connection-string passwords and bearer tokens from error strings', () => {
+  it('scrubs connection-string passwords (including empty username), bearer tokens, and presigned URL secrets', () => {
     const msg = sanitizeErrorText(
-      'Connection failed to postgresql://foodrescue:superpass@127.0.0.1:5432/db with Bearer abc.def.ghi',
+      'Connection failed to postgresql://foodrescue:superpass@127.0.0.1:5432/db and redis://:redispass@127.0.0.1:6379 with Bearer abc.def.ghi and https://minio:9000/b/k?X-Amz-Signature=deadbeef&X-Amz-Expires=300',
     );
     expect(msg).not.toContain('superpass');
+    expect(msg).not.toContain('redispass');
     expect(msg).not.toContain('abc.def.ghi');
+    expect(msg).not.toContain('deadbeef');
     expect(msg).toContain('postgresql://foodrescue:[REDACTED]@');
+    expect(msg).toContain('redis://:[REDACTED]@');
     expect(msg).toContain('Bearer [REDACTED]');
+    expect(msg).toContain('X-Amz-Signature=[REDACTED]');
+
+    const redactedUrlPayload = redactSensitiveData({
+      uploadUrl: 'https://minio:9000/b/k?X-Amz-Signature=secret1',
+      downloadUrl: 'https://minio:9000/b/k?X-Amz-Signature=secret2',
+      nestedUrl: 'https://minio:9000/b/k?X-Amz-Signature=secret3',
+    }) as Record<string, unknown>;
+    expect(redactedUrlPayload.uploadUrl).toBe(REDACTED_VALUE);
+    expect(redactedUrlPayload.downloadUrl).toBe(REDACTED_VALUE);
+    expect(redactedUrlPayload.nestedUrl).toContain('X-Amz-Signature=[REDACTED]');
+    expect(redactedUrlPayload.nestedUrl).not.toContain('secret3');
   });
 
   it('inserts redacted payload into dead_letter_jobs and enqueues DLQ job', async () => {

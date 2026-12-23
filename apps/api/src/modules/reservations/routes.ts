@@ -2,9 +2,11 @@ import type { AppEnv } from '@foodrescue/config';
 import {
   ERROR_CODES,
   FOOD_SAFETY_DISCLAIMER,
+  OUTBOX_EVENT_TYPES,
   cancelReservationSchema,
   errorEnvelopeSchema,
   listingDtoSchema,
+  pickMatchingCapacityRow,
   redactedListingDtoSchema,
   reservationDtoSchema,
   reserveListingSchema,
@@ -205,14 +207,10 @@ export async function registerReservationRoutes(
               )
               .for('update');
 
-            const matchingCap =
-              capRows.find(
-                (c) =>
-                  c.storageCondition === listing.storageCondition &&
-                  (c.zoneId === listing.zoneId || c.zoneId === null),
-              ) ??
-              capRows.find((c) => c.storageCondition === null && c.zoneId === null) ??
-              capRows[0];
+            const matchingCap = pickMatchingCapacityRow(capRows, {
+              storageCondition: listing.storageCondition,
+              zoneId: listing.zoneId,
+            });
 
             const qtyNum = Number(listing.quantity);
             if (recipientOrg.strictCapacity) {
@@ -321,11 +319,13 @@ export async function registerReservationRoutes(
                 {
                   aggregateType: 'reservation',
                   aggregateId: createdRes.id,
-                  eventType: 'reservation.created',
+                  eventType: OUTBOX_EVENT_TYPES.RESERVATION_CREATED,
                   payloadJson: {
                     reservationId: createdRes.id,
                     listingId,
-                    donorOrganisationId: listing.organisationId,
+                    listingTitle: listing.title,
+                    coarseAreaLabel: listing.coarseAreaLabel,
+                    organisationId: listing.organisationId,
                     recipientOrganisationId: auth.activeOrganisationId,
                   },
                 },
@@ -522,8 +522,10 @@ export async function registerReservationRoutes(
                 ),
               )
               .for('update');
-            const matchingCap =
-              capRows.find((c) => c.storageCondition === listing.storageCondition) ?? capRows[0];
+            const matchingCap = pickMatchingCapacityRow(capRows, {
+              storageCondition: listing.storageCondition,
+              zoneId: listing.zoneId,
+            });
             if (matchingCap) {
               const released = Math.max(
                 0,
@@ -582,10 +584,14 @@ export async function registerReservationRoutes(
                 {
                   aggregateType: 'reservation',
                   aggregateId: activeRes.id,
-                  eventType: 'reservation.cancelled',
+                  eventType: OUTBOX_EVENT_TYPES.RESERVATION_CANCELLED,
                   payloadJson: {
                     reservationId: activeRes.id,
                     listingId,
+                    listingTitle: listing.title,
+                    coarseAreaLabel: listing.coarseAreaLabel,
+                    organisationId: listing.organisationId,
+                    recipientOrganisationId: activeRes.recipientOrganisationId,
                     nextListingStatus: nextStatus,
                   },
                 },

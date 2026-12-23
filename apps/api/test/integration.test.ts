@@ -303,6 +303,7 @@ describe('Live PostgreSQL Integration: Zones, Capacity, Listings, Lifecycle, Pro
       url: '/api/v1/auth/invitations/accept',
       payload: {
         membershipId: volInvite.json().membershipId,
+        inviteToken: volInvite.json().inviteToken,
         password: 'TestVolunteer!Password1',
       },
     });
@@ -449,7 +450,7 @@ describe('Live PostgreSQL Integration: Zones, Capacity, Listings, Lifecycle, Pro
     });
     expect(pub2.statusCode).toBe(200);
 
-    // 3. Advisory matches computed on publish
+    // 3. Advisory matches computed on publish (owner allowed, non-owner 404 to prevent triangulation)
     const matchesRes = await app.inject({
       method: 'GET',
       url: `/api/v1/listings/${listing1Id}/matches`,
@@ -459,6 +460,38 @@ describe('Live PostgreSQL Integration: Zones, Capacity, Listings, Lifecycle, Pro
     expect(matchesRes.json().advisoryOnly).toBe(true);
     expect(matchesRes.json().data.length).toBeGreaterThan(0);
     expect(matchesRes.json().data[0].explanation.formula_version).toBe('v1.0.0');
+
+    const foreignMatchesRefresh = await app.inject({
+      method: 'POST',
+      url: `/api/v1/listings/${listing1Id}/matches/refresh`,
+      headers: { cookie: ngoCookies },
+    });
+    expect(foreignMatchesRefresh.statusCode).toBe(404);
+
+    // Listing photo presign + confirm (photoObjectKey persisted only after confirm)
+    const photoPresign = await app.inject({
+      method: 'POST',
+      url: `/api/v1/listings/${listing1Id}/photo-upload-url`,
+      headers: { cookie: donorCookies, 'idempotency-key': `photo-pre-${ts}` },
+      payload: { mimeType: 'image/png', byteSize: 12 },
+    });
+    expect(photoPresign.statusCode).toBe(200);
+    const pngPhoto = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    await fetch(photoPresign.json().uploadUrl, {
+      method: 'PUT',
+      headers: { 'content-type': 'image/png' },
+      body: pngPhoto,
+    });
+    const photoConfirm = await app.inject({
+      method: 'POST',
+      url: `/api/v1/listings/${listing1Id}/photo-confirm`,
+      headers: { cookie: donorCookies, 'idempotency-key': `photo-conf-${ts}` },
+      payload: { objectKey: photoPresign.json().objectKey, mimeType: 'image/png' },
+    });
+    expect(photoConfirm.statusCode).toBe(200);
+    expect(photoConfirm.json().mimeType).toBe('image/png');
 
     // 4. Cross-org browse (geo + allergen exclusion + cursor + PII redaction)
     const browsePage1 = await app.inject({
@@ -561,7 +594,7 @@ describe('Live PostgreSQL Integration: Zones, Capacity, Listings, Lifecycle, Pro
     const task1Id = assignRes.json().task.id as string;
     expect(assignRes.json().task.status).toBe('assigned');
 
-    // Volunteer sees task in GET /pickup-tasks/mine and notification in GET /notifications
+    // Volunteer sees task in GET /pickup-tasks/mine, GET /pickup-tasks/:taskId, and notification in GET /notifications
     const myTasks = await app.inject({
       method: 'GET',
       url: '/api/v1/pickup-tasks/mine',
@@ -569,6 +602,29 @@ describe('Live PostgreSQL Integration: Zones, Capacity, Listings, Lifecycle, Pro
     });
     expect(myTasks.statusCode).toBe(200);
     expect(myTasks.json().data.some((t: { id: string }) => t.id === task1Id)).toBe(true);
+
+    const taskDetail = await app.inject({
+      method: 'GET',
+      url: `/api/v1/pickup-tasks/${task1Id}`,
+      headers: { cookie: volCookies },
+    });
+    expect(taskDetail.statusCode).toBe(200);
+    expect(taskDetail.json().task.latitude).toBeCloseTo(12.971612, 4);
+    expect(taskDetail.json().task.donorContact.phone).toBe('+91-99999-00001');
+
+    // delivery_photo rejected before collected status
+    const earlyProof = await app.inject({
+      method: 'POST',
+      url: `/api/v1/pickup-tasks/${task1Id}/proofs`,
+      headers: { cookie: volCookies, 'idempotency-key': `early-proof-${ts}` },
+      payload: {
+        type: 'delivery_photo',
+        mimeType: 'image/png',
+        byteSize: 12,
+        checksumSha256: 'a'.repeat(64),
+      },
+    });
+    expect(earlyProof.statusCode).toBe(409);
 
     const notifsRes = await app.inject({
       method: 'GET',
@@ -850,6 +906,31 @@ describe('Live PostgreSQL Integration: Zones, Capacity, Listings, Lifecycle, Pro
       .from(outboxEvents)
       .where(inArray(outboxEvents.aggregateId, [listing1Id, listing2Id, task1Id, task2Id]));
     expect(outboxRows.length).toBeGreaterThanOrEqual(4);
+
+    // Admin endpoints require platform_admin and serve all 9 endpoints
+    const nonAdminOrgList = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/organisations',
+      headers: { cookie: donorCookies },
+    });
+    expect(nonAdminOrgList.statusCode).toBe(403);
+
+    const platformAdmin = await loginAs(app, 'platform@foodrescue.example');
+    const adminOrgs = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/organisations',
+      headers: { cookie: platformAdmin.cookies },
+    });
+    expect(adminOrgs.statusCode).toBe(200);
+    expect(adminOrgs.json().data.length).toBeGreaterThan(0);
+
+    const adminExport = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/exports/impact?format=csv',
+      headers: { cookie: platformAdmin.cookies },
+    });
+    expect(adminExport.statusCode).toBe(200);
+    expect(adminExport.headers['content-type']).toContain('text/csv');
   });
 
   it('streams SSE with Last-Event-ID replay, cross-org isolation, snapshot_required, and JWT exp close', async (ctx) => {
@@ -931,15 +1012,16 @@ describe('Live PostgreSQL Integration: Zones, Capacity, Listings, Lifecycle, Pro
     expect(collected).toContain('live-event');
     expect(collected).not.toContain('foreign-should-not-leak');
 
-    // 2. Invalid/stale Last-Event-ID -> snapshot_required
+    // 2. Invalid/overflow Last-Event-ID -> snapshot_required + nosniff header
     const acSnap = new AbortController();
     const snapRes = await fetch(`${address}/api/v1/events/stream`, {
       headers: {
         cookie: donor.cookies,
-        'Last-Event-ID': 'not-a-number',
+        'Last-Event-ID': '999999999999999999999999',
       },
       signal: acSnap.signal,
     });
+    expect(snapRes.headers.get('x-content-type-options')).toBe('nosniff');
     const snapReader = snapRes.body!.getReader();
     const snapChunk = await snapReader.read();
     const snapText = decoder.decode(snapChunk.value);

@@ -1,5 +1,6 @@
+import { OUTBOX_EVENT_TYPES, type SseBroadcastEvent } from '@foodrescue/contracts';
 import type { Logger } from 'pino';
-import { recordDeadLetterJob } from './dlq.js';
+import { recordDeadLetterJob, sanitizeErrorText } from './dlq.js';
 import {
   SSE_PUBSUB_CHANNEL,
   withTransaction,
@@ -69,8 +70,8 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
   const targets: OutboxRouteTarget[] = [];
 
   switch (row.event_type) {
-    case 'listing.published':
-    case 'listing.reopened':
+    case OUTBOX_EVENT_TYPES.LISTING_PUBLISHED:
+    case OUTBOX_EVENT_TYPES.LISTING_REOPENED:
       targets.push(
         {
           queue: 'matching',
@@ -85,7 +86,7 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       );
       break;
 
-    case 'listing.expired':
+    case OUTBOX_EVENT_TYPES.LISTING_EXPIRED:
       targets.push(
         {
           queue: 'notifications',
@@ -100,7 +101,7 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       );
       break;
 
-    case 'listing.expiring_soon':
+    case OUTBOX_EVENT_TYPES.LISTING_EXPIRING_SOON:
       targets.push({
         queue: 'notifications',
         jobName: 'listing_expiring_soon',
@@ -108,7 +109,7 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       });
       break;
 
-    case 'listing.closed':
+    case OUTBOX_EVENT_TYPES.LISTING_CLOSED:
       targets.push({
         queue: 'analytics',
         jobName: 'record_impact_rollup',
@@ -116,7 +117,7 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       });
       break;
 
-    case 'reservation.created':
+    case OUTBOX_EVENT_TYPES.RESERVATION_CREATED:
       targets.push(
         {
           queue: 'notifications',
@@ -136,7 +137,7 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       );
       break;
 
-    case 'reservation.cancelled':
+    case OUTBOX_EVENT_TYPES.RESERVATION_CANCELLED:
       targets.push(
         {
           queue: 'notifications',
@@ -156,7 +157,7 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       );
       break;
 
-    case 'reservation.expired':
+    case OUTBOX_EVENT_TYPES.RESERVATION_EXPIRED:
       targets.push(
         {
           queue: 'notifications',
@@ -171,6 +172,8 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       );
       break;
 
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_ASSIGNED:
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_REASSIGNED:
     case 'pickup.assigned':
     case 'task.assigned':
       targets.push({
@@ -180,7 +183,7 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       });
       break;
 
-    case 'pickup.reminder':
+    case OUTBOX_EVENT_TYPES.PICKUP_REMINDER:
       targets.push({
         queue: 'notifications',
         jobName: 'pickup_reminder',
@@ -188,8 +191,10 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       });
       break;
 
-    case 'pickup.missed':
-    case 'pickup.escalated':
+    case OUTBOX_EVENT_TYPES.PICKUP_MISSED:
+    case OUTBOX_EVENT_TYPES.PICKUP_ESCALATED:
+    case OUTBOX_EVENT_TYPES.LISTING_PICKUP_FAILED:
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_FAILED:
     case 'pickup.failed':
     case 'task.failed':
       targets.push(
@@ -206,6 +211,9 @@ export function routeOutboxEvent(row: OutboxRow): OutboxRoutingPlan {
       );
       break;
 
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_ACCEPTED:
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_COLLECTED:
+    case OUTBOX_EVENT_TYPES.PICKUP_TASK_DELIVERED:
     case 'pickup.accepted':
     case 'task.accepted':
     case 'pickup.collected':
@@ -344,15 +352,51 @@ export class OutboxRelay {
       }
 
       if (plan.publishSse && this.redis) {
-        const sseEnvelope = {
-          id: row.id,
-          event: row.event_type,
-          aggregateType: row.aggregate_type,
-          aggregateId: row.aggregate_id,
-          data: {
-            ...row.payload_json,
-            publishSse: undefined,
-          },
+        const cleanPayload: Record<string, unknown> = { ...row.payload_json };
+        delete cleanPayload.publishSse;
+        const rawSseEventId = cleanPayload.sseEventId;
+        delete cleanPayload.sseEventId;
+
+        const sseEventType =
+          typeof cleanPayload.sseEventType === 'string'
+            ? cleanPayload.sseEventType
+            : row.event_type;
+        delete cleanPayload.sseEventType;
+
+        const channelOrgId =
+          typeof cleanPayload.organisationId === 'string'
+            ? cleanPayload.organisationId
+            : typeof cleanPayload.recipientOrganisationId === 'string'
+              ? cleanPayload.recipientOrganisationId
+              : null;
+        const channelUserId =
+          typeof cleanPayload.volunteerId === 'string' ? cleanPayload.volunteerId : null;
+        const platformBroadcast = Boolean(cleanPayload.platformBroadcast);
+        delete cleanPayload.platformBroadcast;
+
+        let numericId =
+          typeof rawSseEventId === 'number' && Number.isFinite(rawSseEventId)
+            ? rawSseEventId
+            : null;
+
+        if (numericId === null) {
+          const insertedSse = await this.pool.query<{ id: number }>(
+            `INSERT INTO sse_events (
+               event_type, channel_org_id, channel_user_id, platform_broadcast, payload_json
+             ) VALUES ($1, $2, $3, $4, $5::jsonb)
+             RETURNING id`,
+            [sseEventType, channelOrgId, channelUserId, platformBroadcast, JSON.stringify(cleanPayload)],
+          );
+          numericId = insertedSse.rows[0]?.id ?? Date.now();
+        }
+
+        const sseEnvelope: SseBroadcastEvent = {
+          id: numericId,
+          eventType: sseEventType,
+          channelOrgId,
+          channelUserId,
+          platformBroadcast,
+          payloadJson: cleanPayload,
         };
         await this.redis.publish(SSE_PUBSUB_CHANNEL, JSON.stringify(sseEnvelope));
       }
@@ -370,7 +414,8 @@ export class OutboxRelay {
       return 'dispatched';
     } catch (err) {
       const currentNow = this.now();
-      const message = err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const message = sanitizeErrorText(rawMessage, 500) || 'Unknown outbox error';
       const exhausted = row.attempts >= row.max_attempts;
 
       if (exhausted) {

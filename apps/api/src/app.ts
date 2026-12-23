@@ -38,7 +38,10 @@ export interface BuildAppOptions {
   env?: AppEnv;
   db?: DbClient;
   redis?: Redis | null;
-  registerModules?: (app: FastifyInstance, deps: { db: DbClient; env: AppEnv }) => Promise<void> | void;
+  registerModules?: (
+    app: FastifyInstance,
+    deps: { db: DbClient; env: AppEnv; redis?: Redis | null },
+  ) => Promise<void> | void;
 }
 
 export async function registerCoreModules(
@@ -273,7 +276,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<{
       await registerCoreModules(v1, { db, env });
 
       if (options.registerModules) {
-        await options.registerModules(v1, { db, env });
+        await options.registerModules(v1, { db, env, redis });
       }
     },
     { prefix: '/api/v1' },

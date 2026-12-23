@@ -60,10 +60,28 @@ export default function ListingDetailPage() {
     enabled: Boolean(id && session),
   });
 
+  const listing = listingQuery.data;
+  const isOwnerOrg = Boolean(
+    listing && session?.activeOrganisationId === listing.organisationId,
+  );
+  const isRecipientRole =
+    session?.activeRole === 'ngo_coordinator' ||
+    session?.activeRole === 'community_kitchen' ||
+    session?.activeRole === 'org_admin';
+  const canViewMatches = Boolean(
+    session &&
+      listing &&
+      (session.activeRole === 'platform_admin' ||
+        (isOwnerOrg && listing.status === 'published') ||
+        (isRecipientRole &&
+          !isOwnerOrg &&
+          (listing.status === 'reserved' || listing.status === 'pickup_failed'))),
+  );
+
   const matchesQuery = useQuery({
     queryKey: ['listing', id, 'matches'],
     queryFn: () => api.getListingMatches(id!),
-    enabled: Boolean(id && session),
+    enabled: Boolean(id && canViewMatches),
   });
 
   const membersQuery = useQuery({
@@ -71,7 +89,10 @@ export default function ListingDetailPage() {
     queryFn: () => api.listMembers(session!.activeOrganisationId),
     enabled: Boolean(
       session &&
-        (session.activeRole === 'org_admin' || session.activeRole === 'platform_admin'),
+        (session.activeRole === 'org_admin' ||
+          session.activeRole === 'platform_admin' ||
+          session.activeRole === 'ngo_coordinator' ||
+          session.activeRole === 'community_kitchen'),
     ),
   });
 
@@ -159,15 +180,9 @@ export default function ListingDetailPage() {
     );
   }
 
-  const listing = listingQuery.data;
   if (!listing) return null;
 
   const expiry = computeExpiryStatus(listing.expiresAt);
-  const isRecipientRole =
-    session?.activeRole === 'ngo_coordinator' ||
-    session?.activeRole === 'community_kitchen' ||
-    session?.activeRole === 'org_admin';
-  const isOwnerOrg = session?.activeOrganisationId === listing.organisationId;
   const hasExact = 'exactAddress' in listing && Boolean(listing.exactAddress);
   const matches = matchesQuery.data?.data ?? [];
   const volunteers = (membersQuery.data?.data ?? []).filter((m) => m.role === 'volunteer');
@@ -395,7 +410,7 @@ export default function ListingDetailPage() {
               </div>
             ) : null}
 
-            {isRecipientRole && (listing.status === 'reserved' || listing.status === 'pickup_failed') ? (
+            {isRecipientRole && !isOwnerOrg && (listing.status === 'reserved' || listing.status === 'pickup_failed') ? (
               <div className="space-y-2.5">
                 <button
                   type="button"
@@ -524,6 +539,7 @@ export default function ListingDetailPage() {
                         </button>
 
                         {isRecipientRole &&
+                        !isOwnerOrg &&
                         match.targetType === 'volunteer' &&
                         (listing.status === 'reserved' || listing.status === 'pickup_failed') ? (
                           <button

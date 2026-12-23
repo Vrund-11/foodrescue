@@ -46,6 +46,16 @@ const SENSITIVE_EXACT_KEYS = new Set([
   'jwt_secret',
   'databaseurl',
   'database_url',
+  'uploadurl',
+  'upload_url',
+  'downloadurl',
+  'download_url',
+  'xamzsignature',
+  'x_amz_signature',
+  'signedurl',
+  'signed_url',
+  'presignedurl',
+  'presigned_url',
 ]);
 
 const SENSITIVE_SUFFIXES = ['password', 'secret', 'token', 'apikey', 'api_key', 'privatekey', 'private_key'];
@@ -65,8 +75,9 @@ function isSensitiveKey(key: string): boolean {
 export function sanitizeErrorText(input: string | undefined, maxLen = 1000): string {
   if (!input) return '';
   const scrubbed = input
-    .replace(/(postgresql|postgres|rediss?|amqps?|smtps?):\/\/([^:\s]+):([^@\s]+)@/gi, '$1://$2:[REDACTED]@')
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
+    .replace(/(postgresql|postgres|rediss?|amqps?|smtps?):\/\/([^:\s]*):([^@\s]+)@/gi, '$1://$2:[REDACTED]@')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=)[^&\s]+/gi, '$1[REDACTED]');
   return scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen - 3)}...` : scrubbed;
 }
 
@@ -77,6 +88,12 @@ export function sanitizeErrorText(input: string | undefined, maxLen = 1000): str
 export function redactSensitiveData(value: unknown, seen = new WeakSet<object>()): unknown {
   if (value === null || value === undefined) {
     return value;
+  }
+
+  if (typeof value === 'string') {
+    return value
+      .replace(/(postgresql|postgres|rediss?|amqps?|smtps?):\/\/([^:\s]*):([^@\s]+)@/gi, '$1://$2:[REDACTED]@')
+      .replace(/([?&](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=)[^&\s]+/gi, '$1[REDACTED]');
   }
 
   if (typeof value !== 'object') {
